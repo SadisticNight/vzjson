@@ -13,7 +13,7 @@
 
 use std::fmt;
 use std::fs;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::ops::{BitAnd, BitAndAssign, BitOr, BitOrAssign, Not};
 use std::path::Path;
 
@@ -22,10 +22,10 @@ use std::path::Path;
 // ============================================================================
 
 pub const VZJSON_VERSION_MAJOR: u32 = 1;
-pub const VZJSON_VERSION_MINOR: u32 = 0;
-pub const VZJSON_VERSION_PATCH: u32 = 1;
-pub const VZJSON_VERSION_HEX: u32 = 0x010001;
-pub const VZJSON_VERSION_STRING: &str = "1.0.1";
+pub const VZJSON_VERSION_MINOR: u32 = 1;
+pub const VZJSON_VERSION_PATCH: u32 = 0;
+pub const VZJSON_VERSION_HEX: u32 = 0x010100;
+pub const VZJSON_VERSION_STRING: &str = "1.1.0";
 
 pub const fn vzjson_version() -> u32 {
     VZJSON_VERSION_HEX
@@ -737,6 +737,15 @@ impl Doc {
         read_json_insitu(data, flags | ReadFlags::INSITU)
     }
 
+    /// Read and parse JSON from any `std::io::Read` stream.
+    pub fn read_from<R: Read>(mut reader: R, flags: ReadFlags) -> Result<Self, ReadError> {
+        let mut data = Vec::new();
+        reader.read_to_end(&mut data).map_err(|_| {
+            ReadError::new(ReadErrorCode::FileRead, "failed to read from stream", 0)
+        })?;
+        read_json_insitu(data, flags | ReadFlags::INSITU)
+    }
+
     /// Returns the root JSON value, if the document is non-empty.
     #[inline]
     pub fn root(&self) -> Option<ValRef<'_>> {
@@ -789,6 +798,14 @@ impl Doc {
         })?;
         f.write_all(&bytes).map_err(|_| {
             WriteError::new(WriteErrorCode::FileWrite, "failed to write to file")
+        })
+    }
+
+    /// Serialize the document to any `std::io::Write` stream.
+    pub fn write_to<W: Write>(&self, mut writer: W, flags: WriteFlags) -> Result<(), WriteError> {
+        let bytes = self.write_bytes(flags)?;
+        writer.write_all(&bytes).map_err(|_| {
+            WriteError::new(WriteErrorCode::FileWrite, "failed to write to stream")
         })
     }
 
@@ -1056,6 +1073,13 @@ impl<'a> ValRef<'a> {
 
     pub fn write_bytes(&self, flags: WriteFlags) -> Result<Vec<u8>, WriteError> {
         write_val_to_vec(self, flags)
+    }
+
+    pub fn write_to<W: Write>(&self, mut writer: W, flags: WriteFlags) -> Result<(), WriteError> {
+        let bytes = self.write_bytes(flags)?;
+        writer.write_all(&bytes).map_err(|_| {
+            WriteError::new(WriteErrorCode::FileWrite, "failed to write to stream")
+        })
     }
 }
 
@@ -1341,6 +1365,14 @@ impl MutDoc {
             self.arr_append(arr, v);
         }
         arr
+    }
+
+    pub fn obj_with_str(&mut self, pairs: &[(&str, &str)]) -> MutValId {
+        let obj = self.obj();
+        for &(k, v) in pairs {
+            self.obj_add_str(obj, k, v);
+        }
+        obj
     }
 
     /// Deep-copy an immutable `ValRef` into this `MutDoc`.
@@ -1735,6 +1767,40 @@ impl MutDoc {
         }
     }
 
+    // Convenience array helpers
+    pub fn arr_add_str(&mut self, arr: MutValId, v: &str) -> bool {
+        let mv = self.str(v);
+        self.arr_append(arr, mv)
+    }
+    pub fn arr_add_uint(&mut self, arr: MutValId, v: u64) -> bool {
+        let mv = self.uint(v);
+        self.arr_append(arr, mv)
+    }
+    pub fn arr_add_sint(&mut self, arr: MutValId, v: i64) -> bool {
+        let mv = self.sint(v);
+        self.arr_append(arr, mv)
+    }
+    pub fn arr_add_real(&mut self, arr: MutValId, v: f64) -> bool {
+        let mv = self.real(v);
+        self.arr_append(arr, mv)
+    }
+    pub fn arr_add_bool(&mut self, arr: MutValId, v: bool) -> bool {
+        let mv = self.bool(v);
+        self.arr_append(arr, mv)
+    }
+    pub fn arr_add_null(&mut self, arr: MutValId) -> bool {
+        let mv = self.null();
+        self.arr_append(arr, mv)
+    }
+    pub fn arr_add_arr(&mut self, arr: MutValId) -> Option<MutValId> {
+        let child = self.arr();
+        if self.arr_append(arr, child) { Some(child) } else { None }
+    }
+    pub fn arr_add_obj(&mut self, arr: MutValId) -> Option<MutValId> {
+        let child = self.obj();
+        if self.arr_append(arr, child) { Some(child) } else { None }
+    }
+
     // ---- Object Operations ----
     // In an object, each entry is stored as two consecutive linked nodes: key -> val -> next_key -> ...
     // `obj.tail` points to the LAST VALUE node, so `tail.next` is the FIRST KEY node!
@@ -1897,6 +1963,137 @@ impl MutDoc {
     pub fn obj_add_null(&mut self, obj: MutValId, k: &str) -> bool {
         let mk = self.str(k); let mv = self.null(); self.obj_add(obj, mk, mv)
     }
+    pub fn obj_add_arr(&mut self, obj: MutValId, k: &str) -> Option<MutValId> {
+        let mk = self.str(k);
+        let child = self.arr();
+        if self.obj_add(obj, mk, child) { Some(child) } else { None }
+    }
+    pub fn obj_add_obj(&mut self, obj: MutValId, k: &str) -> Option<MutValId> {
+        let mk = self.str(k);
+        let child = self.obj();
+        if self.obj_add(obj, mk, child) { Some(child) } else { None }
+    }
+
+    pub fn obj_rename_key(&mut self, obj: MutValId, old_key: &str, new_key: &str) -> bool {
+        self.obj_rename_key_n(obj, old_key.as_bytes(), new_key.as_bytes())
+    }
+
+    pub fn obj_rename_key_n(&mut self, obj: MutValId, old_key: &[u8], new_key: &[u8]) -> bool {
+        if !self.is_obj(obj) {
+            return false;
+        }
+        let mut cur = self.obj_first_key(obj);
+        while let Some(kid) = cur {
+            if self.str_bytes(kid) == Some(old_key) {
+                let (ofs, len) = self.alloc_bytes(new_key);
+                let n = &mut self.nodes[kid.0 as usize];
+                n.tag = make_tag(TAG_STR, len);
+                n.uni = ofs;
+                return true;
+            }
+            cur = self.obj_next_key(obj, kid);
+        }
+        false
+    }
+
+    /// Deep structural equality between two mutable values (can belong to the same or different `MutDoc`s).
+    pub fn val_equals(&self, a: MutValId, other: &MutDoc, b: MutValId) -> bool {
+        let ta = self.get_type(a);
+        if ta != other.get_type(b) {
+            return false;
+        }
+        match ta {
+            Type::None | Type::Null => true,
+            Type::Bool => self.is_true(a) == other.is_true(b),
+            Type::Raw => self.raw_bytes(a) == other.raw_bytes(b),
+            Type::Str => self.str_bytes(a) == other.str_bytes(b),
+            Type::Num => {
+                if let (Some(u1), Some(u2)) = (self.as_u64(a), other.as_u64(b)) {
+                    u1 == u2
+                } else if let (Some(i1), Some(i2)) = (self.as_i64(a), other.as_i64(b)) {
+                    i1 == i2
+                } else if let (Some(f1), Some(f2)) = (self.as_f64(a), other.as_f64(b)) {
+                    f1 == f2
+                } else {
+                    false
+                }
+            }
+            Type::Arr => {
+                let len = self.len(a);
+                if len != other.len(b) {
+                    return false;
+                }
+                let mut ca = self.arr_first(a);
+                let mut cb = other.arr_first(b);
+                while let (Some(va), Some(vb)) = (ca, cb) {
+                    if !self.val_equals(va, other, vb) {
+                        return false;
+                    }
+                    ca = self.arr_next(a, va);
+                    cb = other.arr_next(b, vb);
+                }
+                ca.is_none() && cb.is_none()
+            }
+            Type::Obj => {
+                let len = self.len(a);
+                if len != other.len(b) {
+                    return false;
+                }
+                if len == 0 {
+                    return true;
+                }
+                if len <= 64 {
+                    let mut used: u64 = 0;
+                    let mut ka = self.obj_first_key(a);
+                    'outer: while let Some(ak) = ka {
+                        let ak_s = self.str_bytes(ak);
+                        let av = MutValId(self.nodes[ak.0 as usize].next);
+                        let mut kb = other.obj_first_key(b);
+                        let mut bi = 0usize;
+                        while let Some(bk) = kb {
+                            let bv = MutValId(other.nodes[bk.0 as usize].next);
+                            if (used & (1u64 << bi)) == 0
+                                && other.str_bytes(bk) == ak_s
+                                && self.val_equals(av, other, bv)
+                            {
+                                used |= 1u64 << bi;
+                                ka = self.obj_next_key(a, ak);
+                                continue 'outer;
+                            }
+                            kb = other.obj_next_key(b, bk);
+                            bi += 1;
+                        }
+                        return false;
+                    }
+                    true
+                } else {
+                    let mut used = vec![false; len];
+                    let mut ka = self.obj_first_key(a);
+                    'outer_big: while let Some(ak) = ka {
+                        let ak_s = self.str_bytes(ak);
+                        let av = MutValId(self.nodes[ak.0 as usize].next);
+                        let mut kb = other.obj_first_key(b);
+                        let mut bi = 0usize;
+                        while let Some(bk) = kb {
+                            let bv = MutValId(other.nodes[bk.0 as usize].next);
+                            if !used[bi]
+                                && other.str_bytes(bk) == ak_s
+                                && self.val_equals(av, other, bv)
+                            {
+                                used[bi] = true;
+                                ka = self.obj_next_key(a, ak);
+                                continue 'outer_big;
+                            }
+                            kb = other.obj_next_key(b, bk);
+                            bi += 1;
+                        }
+                        return false;
+                    }
+                    true
+                }
+            }
+        }
+    }
 
     // ---- Conversion & Serialization ----
 
@@ -1993,6 +2190,42 @@ impl MutDoc {
         })?;
         f.write_all(&bytes).map_err(|_| {
             WriteError::new(WriteErrorCode::FileWrite, "failed to write to file")
+        })
+    }
+
+    pub fn write_to<W: Write>(&self, mut writer: W, flags: WriteFlags) -> Result<(), WriteError> {
+        let bytes = self.write_bytes(flags)?;
+        writer.write_all(&bytes).map_err(|_| {
+            WriteError::new(WriteErrorCode::FileWrite, "failed to write to stream")
+        })
+    }
+
+    pub fn write_val(&self, val: MutValId, flags: WriteFlags) -> Result<String, WriteError> {
+        let bytes = self.write_val_bytes(val, flags)?;
+        String::from_utf8(bytes).map_err(|_| {
+            WriteError::new(WriteErrorCode::InvalidString, "invalid UTF-8 in output")
+        })
+    }
+
+    pub fn write_val_bytes(&self, val: MutValId, flags: WriteFlags) -> Result<Vec<u8>, WriteError> {
+        if (val.0 as usize) >= self.nodes.len() {
+            return Err(WriteError::new(
+                WriteErrorCode::InvalidParameter,
+                "invalid mutable value id",
+            ));
+        }
+        write_mut_val_to_vec(self, val, flags)
+    }
+
+    pub fn write_val_to<W: Write>(
+        &self,
+        val: MutValId,
+        mut writer: W,
+        flags: WriteFlags,
+    ) -> Result<(), WriteError> {
+        let bytes = self.write_val_bytes(val, flags)?;
+        writer.write_all(&bytes).map_err(|_| {
+            WriteError::new(WriteErrorCode::FileWrite, "failed to write to stream")
         })
     }
 
@@ -6035,5 +6268,80 @@ mod tests {
         assert_eq!(root.get_idx(3).unwrap().as_u64(), Some(u64::MAX));
         assert_eq!(root.get_idx(4).unwrap().as_i64(), Some(i64::MIN));
         assert_eq!(root.get_idx(5).unwrap().as_f64(), Some(123456789.12345678));
+    }
+
+    #[test]
+    fn test_mut_doc_convenience_and_equals() {
+        let mut mdoc = MutDoc::new();
+        let root = mdoc.obj();
+        mdoc.set_root(root);
+
+        let arr = mdoc.obj_add_arr(root, "items").unwrap();
+        assert!(mdoc.arr_add_str(arr, "hi"));
+        assert!(mdoc.arr_add_uint(arr, 42));
+        assert!(mdoc.arr_add_sint(arr, -7));
+        assert!(mdoc.arr_add_real(arr, 2.5));
+        assert!(mdoc.arr_add_bool(arr, true));
+        assert!(mdoc.arr_add_null(arr));
+        let sub_arr = mdoc.arr_add_arr(arr).unwrap();
+        assert!(mdoc.arr_add_sint(sub_arr, 9));
+        let sub_obj = mdoc.arr_add_obj(arr).unwrap();
+        assert!(mdoc.obj_add_uint(sub_obj, "x", 1));
+
+        let meta = mdoc.obj_add_obj(root, "meta").unwrap();
+        assert!(mdoc.obj_add_str(meta, "old_k", "val"));
+        assert!(mdoc.obj_rename_key(meta, "old_k", "new_k"));
+        assert!(!mdoc.obj_rename_key_n(meta, b"missing", b"nope"));
+        assert_eq!(
+            mdoc.obj_get(meta, "new_k").and_then(|v| mdoc.as_str(v)),
+            Some("val")
+        );
+
+        let pairs_obj = mdoc.obj_with_str(&[("b", "2"), ("a", "1")]);
+        let pairs_key = mdoc.str("pairs");
+        assert!(mdoc.obj_add(root, pairs_key, pairs_obj));
+
+        // Sub-value serialization
+        let meta_json = mdoc.write_val(meta, WriteFlags::NOFLAG).unwrap();
+        assert_eq!(meta_json, r#"{"new_k":"val"}"#);
+        let meta_bytes = mdoc.write_val_bytes(meta, WriteFlags::NOFLAG).unwrap();
+        assert_eq!(meta_bytes, br#"{"new_k":"val"}"#);
+        assert!(mdoc.write_val_bytes(MutValId(9999), WriteFlags::NOFLAG).is_err());
+
+        // Deep equality (same doc and cross-doc, order-independent objects)
+        let mut other = MutDoc::new();
+        let other_pairs = other.obj_with_str(&[("a", "1"), ("b", "2")]);
+        assert!(mdoc.val_equals(pairs_obj, &other, other_pairs));
+        assert!(mdoc.val_equals(root, &mdoc, root));
+
+        let other_diff = other.obj_with_str(&[("a", "1"), ("b", "3")]);
+        assert!(!mdoc.val_equals(pairs_obj, &other, other_diff));
+        assert!(!mdoc.val_equals(arr, &other, other_pairs));
+    }
+
+    #[test]
+    fn test_io_read_write_streams() {
+        let input = br#"{"k":"v","nums":[1,2,3]}"#;
+        let doc = Doc::read_from(std::io::Cursor::new(input), ReadFlags::NOFLAG).unwrap();
+
+        let mut doc_out = Vec::new();
+        doc.write_to(&mut doc_out, WriteFlags::NOFLAG).unwrap();
+        assert_eq!(doc_out, input);
+
+        let nums_val = doc.root().unwrap().get("nums").unwrap();
+        let mut val_out = Vec::new();
+        nums_val.write_to(&mut val_out, WriteFlags::NOFLAG).unwrap();
+        assert_eq!(val_out, b"[1,2,3]");
+
+        let mdoc = doc.to_mut();
+        let mut mdoc_out = Vec::new();
+        mdoc.write_to(&mut mdoc_out, WriteFlags::NOFLAG).unwrap();
+        assert_eq!(mdoc_out, input);
+
+        let mroot = mdoc.root().unwrap();
+        let mnums = mdoc.obj_get(mroot, "nums").unwrap();
+        let mut mval_out = Vec::new();
+        mdoc.write_val_to(mnums, &mut mval_out, WriteFlags::NOFLAG).unwrap();
+        assert_eq!(mval_out, b"[1,2,3]");
     }
 }
