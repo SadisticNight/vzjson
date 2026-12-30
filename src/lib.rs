@@ -8,14 +8,29 @@
 //! - Fast JSON writer with pretty-printing, Unicode escaping, and FP formatting
 //! - JSON Pointer (RFC 6901), JSON Patch (RFC 6902), and JSON Merge-Patch (RFC 7386)
 
-#![forbid(unsafe_code)]
+#![cfg_attr(not(feature = "std"), no_std)]
+#![cfg_attr(not(feature = "simd"), forbid(unsafe_code))]
 #![allow(dead_code)]
 
-use std::fmt;
+extern crate alloc;
+
+#[cfg(feature = "writer")]
+use alloc::string::String;
+use alloc::vec;
+use alloc::vec::Vec;
+use core::fmt;
+#[cfg(all(feature = "std", any(feature = "reader", feature = "writer")))]
 use std::fs;
-use std::io::{Read, Write};
-use std::ops::{BitAnd, BitAndAssign, BitOr, BitOrAssign, Not};
+#[cfg(all(feature = "std", feature = "reader"))]
+use std::io::Read;
+#[cfg(all(feature = "std", feature = "writer"))]
+use std::io::Write;
+use core::ops::{BitAnd, BitAndAssign, BitOr, BitOrAssign, Not};
+#[cfg(all(feature = "std", any(feature = "reader", feature = "writer")))]
 use std::path::Path;
+
+#[cfg(feature = "vzalloc")]
+pub use mi_alloc::VzAlloc;
 
 // ============================================================================
 // Version
@@ -181,6 +196,65 @@ impl Val {
             None
         }
     }
+
+    #[inline(always)]
+    pub fn is_str(&self) -> bool {
+        self.get_type() == Type::Str
+    }
+
+    #[inline(always)]
+    pub fn is_str_noesc(&self) -> bool {
+        (self.tag as u8) == TAG_STR_NOESC as u8
+    }
+
+    #[inline(always)]
+    pub fn fp_fixed_prec(&self) -> u32 {
+        if !self.is_real() {
+            return 0;
+        }
+        ((self.tag >> 32) as u32 >> 28) & 0x0F
+    }
+
+    #[inline(always)]
+    pub fn is_fp_to_float(&self) -> bool {
+        self.is_real() && (((self.tag >> 32) as u32) & WriteFlags::FP_TO_FLOAT.0) != 0
+    }
+
+    #[inline(always)]
+    pub fn set_fp_to_fixed(&mut self, prec: u32) -> bool {
+        if !self.is_real() || prec > 15 {
+            return false;
+        }
+        self.tag &= !((WriteFlags::fp_to_fixed(15).0 as u64) << 32);
+        self.tag |= (WriteFlags::fp_to_fixed(prec).0 as u64) << 32;
+        true
+    }
+
+    #[inline(always)]
+    pub fn set_fp_to_float(&mut self, flt: bool) -> bool {
+        if !self.is_real() {
+            return false;
+        }
+        let bit = (WriteFlags::FP_TO_FLOAT.0 as u64) << 32;
+        if flt {
+            self.tag |= bit;
+        } else {
+            self.tag &= !bit;
+        }
+        true
+    }
+
+    #[inline(always)]
+    pub fn set_str_noesc(&mut self, noesc: bool) -> bool {
+        if !self.is_str() {
+            return false;
+        }
+        self.tag &= !(SUBTYPE_MASK as u64);
+        if noesc {
+            self.tag |= Subtype::NOESC as u64;
+        }
+        true
+    }
 }
 
 // ============================================================================
@@ -206,6 +280,7 @@ impl ReadFlags {
     pub const ALLOW_EXT_WHITESPACE: Self = Self(1 << 11);
     pub const ALLOW_SINGLE_QUOTED_STR: Self = Self(1 << 12);
     pub const ALLOW_UNQUOTED_KEY: Self = Self(1 << 13);
+    pub const ALLOW_UNESCAPED_CTRL: Self = Self(1 << 14);
     pub const JSON5: Self = Self(
         (1 << 2)
             | (1 << 3)
@@ -214,7 +289,8 @@ impl ReadFlags {
             | (1 << 10)
             | (1 << 11)
             | (1 << 12)
-            | (1 << 13),
+            | (1 << 13)
+            | (1 << 14),
     );
 
     #[inline(always)]
@@ -225,6 +301,31 @@ impl ReadFlags {
     #[inline(always)]
     pub const fn any(self, other: Self) -> bool {
         (self.0 & other.0) != 0
+    }
+
+    #[inline(always)]
+    fn allow_non_standard(self, flag: Self) -> bool {
+        #[cfg(feature = "non-standard")]
+        {
+            self.contains(flag)
+        }
+        #[cfg(not(feature = "non-standard"))]
+        {
+            let _ = flag;
+            false
+        }
+    }
+
+    #[inline(always)]
+    fn skip_utf8_validation(self) -> bool {
+        #[cfg(feature = "utf8-validation")]
+        {
+            self.contains(Self::ALLOW_INVALID_UNICODE)
+        }
+        #[cfg(not(feature = "utf8-validation"))]
+        {
+            true
+        }
     }
 }
 
@@ -298,6 +399,18 @@ impl WriteFlags {
     #[inline(always)]
     pub const fn any(self, other: Self) -> bool {
         (self.0 & other.0) != 0
+    }
+
+    #[inline(always)]
+    fn skip_utf8_validation(self) -> bool {
+        #[cfg(feature = "utf8-validation")]
+        {
+            self.contains(Self::ALLOW_INVALID_UNICODE)
+        }
+        #[cfg(not(feature = "utf8-validation"))]
+        {
+            true
+        }
     }
 }
 
@@ -380,6 +493,7 @@ impl fmt::Display for ReadError {
     }
 }
 
+#[cfg(feature = "std")]
 impl std::error::Error for ReadError {}
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -469,6 +583,7 @@ impl fmt::Display for WriteError {
     }
 }
 
+#[cfg(feature = "std")]
 impl std::error::Error for WriteError {}
 
 #[repr(u32)]
@@ -495,6 +610,7 @@ impl fmt::Display for PtrError {
     }
 }
 
+#[cfg(feature = "std")]
 impl std::error::Error for PtrError {}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -509,6 +625,7 @@ impl fmt::Display for PatchError {
     }
 }
 
+#[cfg(feature = "std")]
 impl std::error::Error for PatchError {}
 
 // ============================================================================
@@ -628,7 +745,7 @@ fn utf8_char_len(bytes: &[u8]) -> Option<usize> {
 
 #[inline]
 fn is_valid_utf8(bytes: &[u8]) -> bool {
-    std::str::from_utf8(bytes).is_ok()
+    core::str::from_utf8(bytes).is_ok()
 }
 
 #[inline]
@@ -678,7 +795,7 @@ fn parse_f64_exact(sig: u64, sig_digits: usize, exp10: i32, neg: bool, raw: &[u8
         return Some(if neg { -val } else { val });
     }
     // Exact fallback via Rust std's Eisel-Lemire + BigInt parser (guaranteed exact round-to-nearest-even)
-    let s = std::str::from_utf8(raw).ok()?;
+    let s = core::str::from_utf8(raw).ok()?;
     let val: f64 = s.parse().ok()?;
     Some(if neg && !val.is_sign_negative() { -val } else { val })
 }
@@ -709,21 +826,25 @@ impl Doc {
     }
 
     /// Parse JSON bytes with the given `ReadFlags`.
+    #[cfg(feature = "reader")]
     pub fn read(input: &[u8], flags: ReadFlags) -> Result<Self, ReadError> {
         read_json(input, flags)
     }
 
     /// Parse JSON bytes in-situ (zero-copy for non-escaped strings, in-place unescaping).
+    #[cfg(feature = "reader")]
     pub fn read_insitu(data: Vec<u8>, flags: ReadFlags) -> Result<Doc, ReadError> {
         read_json_insitu(data, flags | ReadFlags::INSITU)
     }
 
     /// Parse a JSON `&str` with the given `ReadFlags`.
+    #[cfg(feature = "reader")]
     pub fn read_str(input: &str, flags: ReadFlags) -> Result<Self, ReadError> {
         read_json(input.as_bytes(), flags)
     }
 
     /// Read and parse a JSON file (uses zero-copy in-situ parsing on the file buffer).
+    #[cfg(all(feature = "std", feature = "reader"))]
     pub fn read_file(path: impl AsRef<Path>, flags: ReadFlags) -> Result<Self, ReadError> {
         let data = fs::read(path.as_ref()).map_err(|e| {
             let code = match e.kind() {
@@ -738,6 +859,7 @@ impl Doc {
     }
 
     /// Read and parse JSON from any `std::io::Read` stream.
+    #[cfg(all(feature = "std", feature = "reader"))]
     pub fn read_from<R: Read>(mut reader: R, flags: ReadFlags) -> Result<Self, ReadError> {
         let mut data = Vec::new();
         reader.read_to_end(&mut data).map_err(|_| {
@@ -774,7 +896,141 @@ impl Doc {
         &self.vals
     }
 
+    /// Returns a mutable raw `Val` slice for low-level in-place leaf edits.
+    #[inline]
+    pub fn raw_vals_mut(&mut self) -> &mut [Val] {
+        &mut self.vals
+    }
+
+    #[inline]
+    fn can_mutate_leaf(&self, idx: usize) -> bool {
+        idx < self.vals.len() && !matches!(self.vals[idx].get_type(), Type::Arr | Type::Obj)
+    }
+
+    pub fn set_null(&mut self, idx: usize) -> bool {
+        if !self.can_mutate_leaf(idx) {
+            return false;
+        }
+        self.vals[idx] = Val { tag: TAG_NULL, uni: 0 };
+        true
+    }
+
+    pub fn set_bool(&mut self, idx: usize, v: bool) -> bool {
+        if !self.can_mutate_leaf(idx) {
+            return false;
+        }
+        self.vals[idx] = Val {
+            tag: if v { TAG_TRUE } else { TAG_FALSE },
+            uni: 0,
+        };
+        true
+    }
+
+    pub fn set_uint(&mut self, idx: usize, v: u64) -> bool {
+        if !self.can_mutate_leaf(idx) {
+            return false;
+        }
+        self.vals[idx] = Val { tag: TAG_UINT, uni: v };
+        true
+    }
+
+    pub fn set_sint(&mut self, idx: usize, v: i64) -> bool {
+        if !self.can_mutate_leaf(idx) {
+            return false;
+        }
+        self.vals[idx] = Val { tag: TAG_SINT, uni: v as u64 };
+        true
+    }
+
+    pub fn set_real(&mut self, idx: usize, v: f64) -> bool {
+        if !self.can_mutate_leaf(idx) {
+            return false;
+        }
+        self.vals[idx] = Val { tag: TAG_REAL, uni: v.to_bits() };
+        true
+    }
+
+    pub fn set_float(&mut self, idx: usize, v: f32) -> bool {
+        if !self.can_mutate_leaf(idx) {
+            return false;
+        }
+        self.vals[idx] = Val {
+            tag: TAG_REAL | ((WriteFlags::FP_TO_FLOAT.0 as u64) << 32),
+            uni: (v as f64).to_bits(),
+        };
+        true
+    }
+
+    pub fn set_str(&mut self, idx: usize, s: &str) -> bool {
+        self.set_strn(idx, s.as_bytes())
+    }
+
+    pub fn set_strn(&mut self, idx: usize, s: &[u8]) -> bool {
+        if !self.can_mutate_leaf(idx) {
+            return false;
+        }
+        let ofs = self.buf.len() as u64;
+        self.buf.extend_from_slice(s);
+        self.vals[idx] = Val {
+            tag: make_tag(TAG_STR, s.len()),
+            uni: ofs,
+        };
+        true
+    }
+
+    pub fn set_raw(&mut self, idx: usize, s: &str) -> bool {
+        self.set_rawn(idx, s.as_bytes())
+    }
+
+    pub fn set_rawn(&mut self, idx: usize, s: &[u8]) -> bool {
+        if !self.can_mutate_leaf(idx) {
+            return false;
+        }
+        let ofs = self.buf.len() as u64;
+        self.buf.extend_from_slice(s);
+        self.vals[idx] = Val {
+            tag: make_tag(TAG_RAW, s.len()),
+            uni: ofs,
+        };
+        true
+    }
+
+    pub fn set_fp_to_fixed(&mut self, idx: usize, prec: u32) -> bool {
+        self.can_mutate_leaf(idx) && self.vals[idx].set_fp_to_fixed(prec)
+    }
+
+    pub fn set_fp_to_float(&mut self, idx: usize, flt: bool) -> bool {
+        self.can_mutate_leaf(idx) && self.vals[idx].set_fp_to_float(flt)
+    }
+
+    pub fn set_str_noesc(&mut self, idx: usize, noesc: bool) -> bool {
+        self.can_mutate_leaf(idx) && self.vals[idx].set_str_noesc(noesc)
+    }
+
+    /// Resolve a JSON Pointer (RFC 6901) against the document root.
+    #[cfg(feature = "utils")]
+    pub fn ptr(&self, pointer: &str) -> Result<ValRef<'_>, PtrError> {
+        let root = self.root().ok_or(PtrError {
+            code: PtrErrorCode::Null,
+            msg: "empty document",
+            pos: 0,
+        })?;
+        ptr_get_val(root, pointer)
+    }
+
+    /// Resolve a byte-slice JSON Pointer (RFC 6901) against the document root.
+    #[cfg(feature = "utils")]
+    pub fn ptr_n(&self, pointer: &[u8]) -> Result<ValRef<'_>, PtrError> {
+        let root = self.root().ok_or(PtrError {
+            code: PtrErrorCode::Null,
+            msg: "empty document",
+            pos: 0,
+        })?;
+        ptr_get_val_n(root, pointer)
+    }
+
     /// Serialize the document to a `String`.
+    #[cfg(feature = "writer")]
     pub fn write(&self, flags: WriteFlags) -> Result<String, WriteError> {
         let bytes = self.write_bytes(flags)?;
         String::from_utf8(bytes).map_err(|_| {
@@ -783,6 +1039,7 @@ impl Doc {
     }
 
     /// Serialize the document to UTF-8 bytes.
+    #[cfg(feature = "writer")]
     pub fn write_bytes(&self, flags: WriteFlags) -> Result<Vec<u8>, WriteError> {
         let root = self.root().ok_or_else(|| {
             WriteError::new(WriteErrorCode::InvalidParameter, "document has no root value")
@@ -790,7 +1047,17 @@ impl Doc {
         write_val_to_vec(&root, flags)
     }
 
+    /// Serialize the document to a caller-provided buffer without heap allocation.
+    #[cfg(feature = "writer")]
+    pub fn write_buf(&self, buf: &mut [u8], flags: WriteFlags) -> Result<usize, WriteError> {
+        let root = self.root().ok_or_else(|| {
+            WriteError::new(WriteErrorCode::InvalidValueType, "empty document")
+        })?;
+        root.write_buf(buf, flags)
+    }
+
     /// Serialize the document to a file.
+    #[cfg(all(feature = "std", feature = "writer"))]
     pub fn write_file(&self, path: impl AsRef<Path>, flags: WriteFlags) -> Result<(), WriteError> {
         let bytes = self.write_bytes(flags)?;
         let mut f = fs::File::create(path.as_ref()).map_err(|_| {
@@ -802,6 +1069,7 @@ impl Doc {
     }
 
     /// Serialize the document to any `std::io::Write` stream.
+    #[cfg(all(feature = "std", feature = "writer"))]
     pub fn write_to<W: Write>(&self, mut writer: W, flags: WriteFlags) -> Result<(), WriteError> {
         let bytes = self.write_bytes(flags)?;
         writer.write_all(&bytes).map_err(|_| {
@@ -828,6 +1096,11 @@ pub struct ValRef<'a> {
 }
 
 impl<'a> ValRef<'a> {
+    #[inline(always)]
+    pub fn idx(&self) -> usize {
+        self.idx
+    }
+
     #[inline(always)]
     fn val(&self) -> &Val {
         &self.doc.vals[self.idx]
@@ -938,7 +1211,7 @@ impl<'a> ValRef<'a> {
     #[inline]
     pub fn as_str(&self) -> Option<&'a str> {
         if self.is_str() {
-            std::str::from_utf8(self.str_slice()).ok()
+            core::str::from_utf8(self.str_slice()).ok()
         } else {
             None
         }
@@ -947,7 +1220,7 @@ impl<'a> ValRef<'a> {
     #[inline]
     pub fn as_raw(&self) -> Option<&'a str> {
         if self.is_raw() {
-            std::str::from_utf8(self.str_slice()).ok()
+            core::str::from_utf8(self.str_slice()).ok()
         } else {
             None
         }
@@ -1044,19 +1317,29 @@ impl<'a> ValRef<'a> {
     #[inline]
     pub fn iter_obj(&self) -> ObjIter<'a> {
         if self.is_obj() {
+            let len = self.len();
             ObjIter {
                 doc: self.doc,
+                first: self.idx + 1,
                 cur: self.idx + 1,
-                rem: self.len(),
+                rem: len,
+                max: len,
             }
         } else {
-            ObjIter { doc: self.doc, cur: 0, rem: 0 }
+            ObjIter { doc: self.doc, first: 0, cur: 0, rem: 0, max: 0 }
         }
     }
 
     /// Resolve a JSON Pointer (RFC 6901) against this value.
+    #[cfg(feature = "utils")]
     pub fn ptr(&self, pointer: &str) -> Result<ValRef<'a>, PtrError> {
         ptr_get_val(*self, pointer)
+    }
+
+    /// Resolve a byte-slice JSON Pointer (RFC 6901) against this value.
+    #[cfg(feature = "utils")]
+    pub fn ptr_n(&self, pointer: &[u8]) -> Result<ValRef<'a>, PtrError> {
+        ptr_get_val_n(*self, pointer)
     }
 
     /// Deep structural equality (objects compared order-independently, numbers by value).
@@ -1064,6 +1347,7 @@ impl<'a> ValRef<'a> {
         val_equals(*self, *other)
     }
 
+    #[cfg(feature = "writer")]
     pub fn write(&self, flags: WriteFlags) -> Result<String, WriteError> {
         let bytes = write_val_to_vec(self, flags)?;
         String::from_utf8(bytes).map_err(|_| {
@@ -1071,10 +1355,34 @@ impl<'a> ValRef<'a> {
         })
     }
 
+    #[cfg(feature = "writer")]
     pub fn write_bytes(&self, flags: WriteFlags) -> Result<Vec<u8>, WriteError> {
         write_val_to_vec(self, flags)
     }
 
+    #[cfg(feature = "writer")]
+    pub fn write_buf(&self, buf: &mut [u8], flags: WriteFlags) -> Result<usize, WriteError> {
+        let indent = IndentStyle::from_flags(flags);
+        let mut out = SliceOut { buf, pos: 0 };
+        write_val_rec(*self, flags, indent, 0, &mut out)?;
+        if flags.contains(WriteFlags::NEWLINE_AT_END) {
+            out.push_byte(b'\n')?;
+        }
+        Ok(out.pos)
+    }
+
+    #[cfg(all(feature = "std", feature = "writer"))]
+    pub fn write_file(&self, path: impl AsRef<Path>, flags: WriteFlags) -> Result<(), WriteError> {
+        let bytes = self.write_bytes(flags)?;
+        let mut f = fs::File::create(path.as_ref()).map_err(|_| {
+            WriteError::new(WriteErrorCode::FileOpen, "failed to open file for writing")
+        })?;
+        f.write_all(&bytes).map_err(|_| {
+            WriteError::new(WriteErrorCode::FileWrite, "failed to write to file")
+        })
+    }
+
+    #[cfg(all(feature = "std", feature = "writer"))]
     pub fn write_to<W: Write>(&self, mut writer: W, flags: WriteFlags) -> Result<(), WriteError> {
         let bytes = self.write_bytes(flags)?;
         writer.write_all(&bytes).map_err(|_| {
@@ -1085,9 +1393,16 @@ impl<'a> ValRef<'a> {
 
 impl<'a> fmt::Debug for ValRef<'a> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self.write(WriteFlags::NOFLAG) {
-            Ok(s) => f.write_str(&s),
-            Err(_) => write!(f, "<Val:{}>", self.get_type_desc()),
+        #[cfg(feature = "writer")]
+        {
+            match self.write(WriteFlags::NOFLAG) {
+                Ok(s) => f.write_str(&s),
+                Err(_) => write!(f, "<Val:{}>", self.get_type_desc()),
+            }
+        }
+        #[cfg(not(feature = "writer"))]
+        {
+            write!(f, "<Val:{}>", self.get_type_desc())
         }
     }
 }
@@ -1119,8 +1434,35 @@ impl<'a> ExactSizeIterator for ArrIter<'a> {}
 
 pub struct ObjIter<'a> {
     doc: &'a Doc,
+    first: usize,
     cur: usize,
     rem: usize,
+    max: usize,
+}
+
+impl<'a> ObjIter<'a> {
+    /// Cursor-based key lookup (O(1) amortized for in-order keys, wraps around once).
+    pub fn get(&mut self, key: &str) -> Option<ValRef<'a>> {
+        self.get_n(key.as_bytes())
+    }
+
+    /// Cursor-based byte-slice key lookup (O(1) amortized for in-order keys, wraps around once).
+    pub fn get_n(&mut self, key: &[u8]) -> Option<ValRef<'a>> {
+        if self.max == 0 {
+            return None;
+        }
+        for _ in 0..self.max {
+            if self.rem == 0 {
+                self.cur = self.first;
+                self.rem = self.max;
+            }
+            let (k, v) = self.next()?;
+            if k.str_slice() == key {
+                return Some(v);
+            }
+        }
+        None
+    }
 }
 
 impl<'a> Iterator for ObjIter<'a> {
@@ -1301,6 +1643,9 @@ impl MutDoc {
     #[inline] pub fn uint(&mut self, v: u64) -> MutValId { self.alloc_node(TAG_UINT, v) }
     #[inline] pub fn sint(&mut self, v: i64) -> MutValId { self.alloc_node(TAG_SINT, v as u64) }
     #[inline] pub fn real(&mut self, v: f64) -> MutValId { self.alloc_node(TAG_REAL, v.to_bits()) }
+    #[inline] pub fn float(&mut self, v: f32) -> MutValId {
+        self.alloc_node(TAG_REAL | ((WriteFlags::FP_TO_FLOAT.0 as u64) << 32), (v as f64).to_bits())
+    }
     #[inline] pub fn arr(&mut self) -> MutValId { self.alloc_node(TAG_ARR, 0) }
     #[inline] pub fn obj(&mut self) -> MutValId { self.alloc_node(TAG_OBJ, 0) }
 
@@ -1367,10 +1712,82 @@ impl MutDoc {
         arr
     }
 
+    pub fn arr_with_i8(&mut self, vals: &[i8]) -> MutValId {
+        let arr = self.arr();
+        for &n in vals {
+            let v = self.sint(n as i64);
+            self.arr_append(arr, v);
+        }
+        arr
+    }
+
+    pub fn arr_with_i16(&mut self, vals: &[i16]) -> MutValId {
+        let arr = self.arr();
+        for &n in vals {
+            let v = self.sint(n as i64);
+            self.arr_append(arr, v);
+        }
+        arr
+    }
+
+    pub fn arr_with_i32(&mut self, vals: &[i32]) -> MutValId {
+        let arr = self.arr();
+        for &n in vals {
+            let v = self.sint(n as i64);
+            self.arr_append(arr, v);
+        }
+        arr
+    }
+
+    pub fn arr_with_u8(&mut self, vals: &[u8]) -> MutValId {
+        let arr = self.arr();
+        for &n in vals {
+            let v = self.uint(n as u64);
+            self.arr_append(arr, v);
+        }
+        arr
+    }
+
+    pub fn arr_with_u16(&mut self, vals: &[u16]) -> MutValId {
+        let arr = self.arr();
+        for &n in vals {
+            let v = self.uint(n as u64);
+            self.arr_append(arr, v);
+        }
+        arr
+    }
+
+    pub fn arr_with_u32(&mut self, vals: &[u32]) -> MutValId {
+        let arr = self.arr();
+        for &n in vals {
+            let v = self.uint(n as u64);
+            self.arr_append(arr, v);
+        }
+        arr
+    }
+
+    pub fn arr_with_f32(&mut self, vals: &[f32]) -> MutValId {
+        let arr = self.arr();
+        for &n in vals {
+            let v = self.float(n);
+            self.arr_append(arr, v);
+        }
+        arr
+    }
+
     pub fn obj_with_str(&mut self, pairs: &[(&str, &str)]) -> MutValId {
         let obj = self.obj();
         for &(k, v) in pairs {
             self.obj_add_str(obj, k, v);
+        }
+        obj
+    }
+
+    pub fn obj_with_kv(&mut self, pairs: &[(&str, MutValId)]) -> MutValId {
+        let obj = self.obj();
+        for &(k, v) in pairs {
+            let mk = self.str(k);
+            self.obj_add(obj, mk, v);
         }
         obj
     }
@@ -1382,7 +1799,13 @@ impl MutDoc {
             Type::Null => self.null(),
             Type::Bool => self.bool(val.is_true()),
             Type::Raw => self.rawn(val.str_slice()),
-            Type::Str => self.strn(val.str_slice()),
+            Type::Str => {
+                let mv = self.strn(val.str_slice());
+                if val.val().is_str_noesc() {
+                    self.set_str_noesc(mv, true);
+                }
+                mv
+            }
             Type::Num => {
                 let raw = val.val();
                 self.alloc_node(raw.tag, raw.uni)
@@ -1399,6 +1822,9 @@ impl MutDoc {
                 let obj = self.obj();
                 for (k, v) in val.iter_obj() {
                     let mk = self.strn(k.str_slice());
+                    if k.val().is_str_noesc() {
+                        self.set_str_noesc(mk, true);
+                    }
                     let mv = self.copy_from_val(&v);
                     self.obj_add(obj, mk, mv);
                 }
@@ -1420,7 +1846,11 @@ impl MutDoc {
             }
             Type::Str => {
                 let bytes = src.str_bytes(id).unwrap_or(&[]);
-                self.strn(bytes)
+                let mv = self.strn(bytes);
+                if src.is_str_noesc(id) {
+                    self.set_str_noesc(mv, true);
+                }
+                mv
             }
             Type::Num => {
                 let node = &src.nodes[id.0 as usize];
@@ -1523,7 +1953,7 @@ impl MutDoc {
 
     #[inline]
     pub fn as_str(&self, id: MutValId) -> Option<&str> {
-        self.str_bytes(id).and_then(|b| std::str::from_utf8(b).ok())
+        self.str_bytes(id).and_then(|b| core::str::from_utf8(b).ok())
     }
 
     #[inline]
@@ -1584,6 +2014,87 @@ impl MutDoc {
         n.tag = make_tag(TAG_STR, len);
         n.uni = ofs;
         n.tail = MUT_NONE;
+    }
+
+    pub fn set_strn(&mut self, id: MutValId, s: &[u8]) -> bool {
+        if (id.0 as usize) >= self.nodes.len() {
+            return false;
+        }
+        let (ofs, len) = self.alloc_bytes(s);
+        let n = &mut self.nodes[id.0 as usize];
+        n.tag = make_tag(TAG_STR, len);
+        n.uni = ofs;
+        n.tail = MUT_NONE;
+        true
+    }
+
+    pub fn set_float(&mut self, id: MutValId, v: f32) -> bool {
+        if (id.0 as usize) >= self.nodes.len() {
+            return false;
+        }
+        let n = &mut self.nodes[id.0 as usize];
+        n.tag = TAG_REAL | ((WriteFlags::FP_TO_FLOAT.0 as u64) << 32);
+        n.uni = (v as f64).to_bits();
+        n.tail = MUT_NONE;
+        true
+    }
+
+    pub fn set_raw(&mut self, id: MutValId, s: &str) -> bool {
+        self.set_rawn(id, s.as_bytes())
+    }
+
+    pub fn set_rawn(&mut self, id: MutValId, s: &[u8]) -> bool {
+        if (id.0 as usize) >= self.nodes.len() {
+            return false;
+        }
+        let (ofs, len) = self.alloc_bytes(s);
+        let n = &mut self.nodes[id.0 as usize];
+        n.tag = make_tag(TAG_RAW, len);
+        n.uni = ofs;
+        n.tail = MUT_NONE;
+        true
+    }
+
+    pub fn set_fp_to_fixed(&mut self, id: MutValId, prec: u32) -> bool {
+        if (id.0 as usize) >= self.nodes.len() || !self.is_real(id) || prec > 15 {
+            return false;
+        }
+        let n = &mut self.nodes[id.0 as usize];
+        n.tag &= !((WriteFlags::fp_to_fixed(15).0 as u64) << 32);
+        n.tag |= (WriteFlags::fp_to_fixed(prec).0 as u64) << 32;
+        true
+    }
+
+    pub fn set_fp_to_float(&mut self, id: MutValId, flt: bool) -> bool {
+        if (id.0 as usize) >= self.nodes.len() || !self.is_real(id) {
+            return false;
+        }
+        let n = &mut self.nodes[id.0 as usize];
+        let bit = (WriteFlags::FP_TO_FLOAT.0 as u64) << 32;
+        if flt {
+            n.tag |= bit;
+        } else {
+            n.tag &= !bit;
+        }
+        true
+    }
+
+    pub fn set_str_noesc(&mut self, id: MutValId, noesc: bool) -> bool {
+        if (id.0 as usize) >= self.nodes.len() || !self.is_str(id) {
+            return false;
+        }
+        let n = &mut self.nodes[id.0 as usize];
+        n.tag &= !(SUBTYPE_MASK as u64);
+        if noesc {
+            n.tag |= Subtype::NOESC as u64;
+        }
+        true
+    }
+
+    #[inline]
+    pub fn is_str_noesc(&self, id: MutValId) -> bool {
+        (id.0 as usize) < self.nodes.len()
+            && (self.nodes[id.0 as usize].tag as u8) == TAG_STR_NOESC as u8
     }
 
     // ---- Array Operations ----
@@ -1713,6 +2224,71 @@ impl MutDoc {
         Some(target)
     }
 
+    pub fn arr_remove_first(&mut self, arr: MutValId) -> Option<MutValId> {
+        self.arr_remove(arr, 0)
+    }
+
+    pub fn arr_remove_last(&mut self, arr: MutValId) -> Option<MutValId> {
+        let len = self.len(arr);
+        if !self.is_arr(arr) || len == 0 {
+            return None;
+        }
+        let target = self.nodes[arr.0 as usize].tail;
+        if len == 1 {
+            self.nodes[arr.0 as usize].tail = MUT_NONE;
+        } else {
+            let next = self.nodes[target as usize].next;
+            let prev = self.nodes[target as usize].prev;
+            self.nodes[prev as usize].next = next;
+            self.nodes[next as usize].prev = prev;
+            self.nodes[arr.0 as usize].tail = prev;
+        }
+        self.nodes[target as usize].next = MUT_NONE;
+        self.nodes[target as usize].prev = MUT_NONE;
+        self.set_container_len(arr, len - 1);
+        Some(MutValId(target))
+    }
+
+    pub fn arr_remove_range(&mut self, arr: MutValId, idx: usize, len: usize) -> bool {
+        if !self.is_arr(arr) {
+            return false;
+        }
+        let arr_len = self.len(arr);
+        let Some(end) = idx.checked_add(len) else {
+            return false;
+        };
+        if end > arr_len {
+            return false;
+        }
+        if len == 0 {
+            return true;
+        }
+        let mut cur = self.nodes[self.nodes[arr.0 as usize].tail as usize].next;
+        for _ in 0..idx {
+            cur = self.nodes[cur as usize].next;
+        }
+        let before = self.nodes[cur as usize].prev;
+        let mut del = cur;
+        for _ in 0..len {
+            let nxt = self.nodes[del as usize].next;
+            self.nodes[del as usize].next = MUT_NONE;
+            self.nodes[del as usize].prev = MUT_NONE;
+            del = nxt;
+        }
+        let after = del;
+        if len == arr_len {
+            self.nodes[arr.0 as usize].tail = MUT_NONE;
+        } else {
+            self.nodes[before as usize].next = after;
+            self.nodes[after as usize].prev = before;
+            if end == arr_len {
+                self.nodes[arr.0 as usize].tail = before;
+            }
+        }
+        self.set_container_len(arr, arr_len - len);
+        true
+    }
+
     pub fn arr_replace(&mut self, arr: MutValId, idx: usize, val: MutValId) -> Option<MutValId> {
         let len = self.len(arr);
         if !self.is_arr(arr) || idx >= len {
@@ -1772,6 +2348,18 @@ impl MutDoc {
         let mv = self.str(v);
         self.arr_append(arr, mv)
     }
+    pub fn arr_add_strn(&mut self, arr: MutValId, v: &[u8]) -> bool {
+        let mv = self.strn(v);
+        self.arr_append(arr, mv)
+    }
+    pub fn arr_add_raw(&mut self, arr: MutValId, v: &str) -> bool {
+        let mv = self.raw(v);
+        self.arr_append(arr, mv)
+    }
+    pub fn arr_add_rawn(&mut self, arr: MutValId, v: &[u8]) -> bool {
+        let mv = self.rawn(v);
+        self.arr_append(arr, mv)
+    }
     pub fn arr_add_uint(&mut self, arr: MutValId, v: u64) -> bool {
         let mv = self.uint(v);
         self.arr_append(arr, mv)
@@ -1782,6 +2370,10 @@ impl MutDoc {
     }
     pub fn arr_add_real(&mut self, arr: MutValId, v: f64) -> bool {
         let mv = self.real(v);
+        self.arr_append(arr, mv)
+    }
+    pub fn arr_add_float(&mut self, arr: MutValId, v: f32) -> bool {
+        let mv = self.float(v);
         self.arr_append(arr, mv)
     }
     pub fn arr_add_bool(&mut self, arr: MutValId, v: bool) -> bool {
@@ -1944,9 +2536,157 @@ impl MutDoc {
         true
     }
 
+    pub fn obj_insert(&mut self, obj: MutValId, key: MutValId, val: MutValId, idx: usize) -> bool {
+        if !self.is_obj(obj) || !self.is_str(key) {
+            return false;
+        }
+        let len = self.len(obj);
+        if idx > len {
+            return false;
+        }
+        if len == 0 || idx == len {
+            return self.obj_add(obj, key, val);
+        }
+        let mut target_key = self.obj_first_key(obj).unwrap();
+        for _ in 0..idx {
+            let v = self.nodes[target_key.0 as usize].next;
+            target_key = MutValId(self.nodes[v as usize].next);
+        }
+        let prev_val = self.nodes[target_key.0 as usize].prev;
+        self.nodes[key.0 as usize].prev = prev_val;
+        self.nodes[key.0 as usize].next = val.0;
+        self.nodes[val.0 as usize].prev = key.0;
+        self.nodes[val.0 as usize].next = target_key.0;
+        self.nodes[prev_val as usize].next = key.0;
+        self.nodes[target_key.0 as usize].prev = val.0;
+        self.set_container_len(obj, len + 1);
+        true
+    }
+
+    pub fn obj_replace(&mut self, obj: MutValId, key: MutValId, val: MutValId) -> bool {
+        if !self.is_obj(obj) || !self.is_str(key) {
+            return false;
+        }
+        let k_node = &self.nodes[key.0 as usize];
+        let k_ofs = k_node.uni as usize;
+        let k_len = tag_len(k_node.tag);
+        let len = self.len(obj);
+        let mut cur = self.obj_first_key(obj);
+        while let Some(kid) = cur {
+            let c_node = &self.nodes[kid.0 as usize];
+            let c_ofs = c_node.uni as usize;
+            let c_len = tag_len(c_node.tag);
+            if c_len == k_len && self.buf[c_ofs..c_ofs + c_len] == self.buf[k_ofs..k_ofs + k_len] {
+                let old_val = self.nodes[kid.0 as usize].next;
+                let prev_val = self.nodes[kid.0 as usize].prev;
+                let next_key = self.nodes[old_val as usize].next;
+                if len == 1 {
+                    self.nodes[key.0 as usize].next = val.0;
+                    self.nodes[val.0 as usize].prev = key.0;
+                    self.nodes[val.0 as usize].next = key.0;
+                    self.nodes[key.0 as usize].prev = val.0;
+                    self.nodes[obj.0 as usize].tail = val.0;
+                } else {
+                    self.nodes[key.0 as usize].next = val.0;
+                    self.nodes[val.0 as usize].prev = key.0;
+                    self.nodes[key.0 as usize].prev = prev_val;
+                    self.nodes[val.0 as usize].next = next_key;
+                    self.nodes[prev_val as usize].next = key.0;
+                    self.nodes[next_key as usize].prev = val.0;
+                    if self.nodes[obj.0 as usize].tail == old_val {
+                        self.nodes[obj.0 as usize].tail = val.0;
+                    }
+                }
+                if kid.0 != key.0 {
+                    self.nodes[kid.0 as usize].next = MUT_NONE;
+                    self.nodes[kid.0 as usize].prev = MUT_NONE;
+                }
+                if old_val != val.0 {
+                    self.nodes[old_val as usize].next = MUT_NONE;
+                    self.nodes[old_val as usize].prev = MUT_NONE;
+                }
+                return true;
+            }
+            cur = self.obj_next_key(obj, kid);
+        }
+        false
+    }
+
+    pub fn obj_rotate(&mut self, obj: MutValId, idx: usize) -> bool {
+        if !self.is_obj(obj) {
+            return false;
+        }
+        let len = self.len(obj);
+        if len <= 1 || idx == 0 {
+            return true;
+        }
+        let idx = idx % len;
+        if idx == 0 {
+            return true;
+        }
+        let mut new_head_key = match self.obj_first_key(obj) {
+            Some(k) => k,
+            None => return false,
+        };
+        for _ in 0..idx {
+            let v = self.nodes[new_head_key.0 as usize].next;
+            new_head_key = MutValId(self.nodes[v as usize].next);
+        }
+        let new_tail_val = self.nodes[new_head_key.0 as usize].prev;
+        self.nodes[obj.0 as usize].tail = new_tail_val;
+        true
+    }
+
+    pub fn obj_remove(&mut self, obj: MutValId, key: MutValId) -> Option<MutValId> {
+        if !self.is_obj(obj) || !self.is_str(key) {
+            return None;
+        }
+        let k_node = &self.nodes[key.0 as usize];
+        let k_ofs = k_node.uni as usize;
+        let k_len = tag_len(k_node.tag);
+        let len = self.len(obj);
+        let mut cur = self.obj_first_key(obj);
+        while let Some(kid) = cur {
+            let c_node = &self.nodes[kid.0 as usize];
+            let c_ofs = c_node.uni as usize;
+            let c_len = tag_len(c_node.tag);
+            if c_len == k_len && self.buf[c_ofs..c_ofs + c_len] == self.buf[k_ofs..k_ofs + k_len] {
+                let vid = MutValId(self.nodes[kid.0 as usize].next);
+                if len == 1 {
+                    self.nodes[obj.0 as usize].tail = MUT_NONE;
+                } else {
+                    let prev_val = self.nodes[kid.0 as usize].prev;
+                    let next_key = self.nodes[vid.0 as usize].next;
+                    self.nodes[prev_val as usize].next = next_key;
+                    self.nodes[next_key as usize].prev = prev_val;
+                    if self.nodes[obj.0 as usize].tail == vid.0 {
+                        self.nodes[obj.0 as usize].tail = prev_val;
+                    }
+                }
+                self.nodes[kid.0 as usize].next = MUT_NONE;
+                self.nodes[kid.0 as usize].prev = MUT_NONE;
+                self.nodes[vid.0 as usize].next = MUT_NONE;
+                self.nodes[vid.0 as usize].prev = MUT_NONE;
+                self.set_container_len(obj, len - 1);
+                return Some(vid);
+            }
+            cur = self.obj_next_key(obj, kid);
+        }
+        None
+    }
+
     // Convenience object helpers
     pub fn obj_add_str(&mut self, obj: MutValId, k: &str, v: &str) -> bool {
         let mk = self.str(k); let mv = self.str(v); self.obj_add(obj, mk, mv)
+    }
+    pub fn obj_add_strn(&mut self, obj: MutValId, k: &str, v: &[u8]) -> bool {
+        let mk = self.str(k); let mv = self.strn(v); self.obj_add(obj, mk, mv)
+    }
+    pub fn obj_add_raw(&mut self, obj: MutValId, k: &str, v: &str) -> bool {
+        let mk = self.str(k); let mv = self.raw(v); self.obj_add(obj, mk, mv)
+    }
+    pub fn obj_add_rawn(&mut self, obj: MutValId, k: &str, v: &[u8]) -> bool {
+        let mk = self.str(k); let mv = self.rawn(v); self.obj_add(obj, mk, mv)
     }
     pub fn obj_add_uint(&mut self, obj: MutValId, k: &str, v: u64) -> bool {
         let mk = self.str(k); let mv = self.uint(v); self.obj_add(obj, mk, mv)
@@ -1956,6 +2696,9 @@ impl MutDoc {
     }
     pub fn obj_add_real(&mut self, obj: MutValId, k: &str, v: f64) -> bool {
         let mk = self.str(k); let mv = self.real(v); self.obj_add(obj, mk, mv)
+    }
+    pub fn obj_add_float(&mut self, obj: MutValId, k: &str, v: f32) -> bool {
+        let mk = self.str(k); let mv = self.float(v); self.obj_add(obj, mk, mv)
     }
     pub fn obj_add_bool(&mut self, obj: MutValId, k: &str, v: bool) -> bool {
         let mk = self.str(k); let mv = self.bool(v); self.obj_add(obj, mk, mv)
@@ -1972,6 +2715,34 @@ impl MutDoc {
         let mk = self.str(k);
         let child = self.obj();
         if self.obj_add(obj, mk, child) { Some(child) } else { None }
+    }
+
+    pub fn obj_put_null(&mut self, obj: MutValId, k: &str) -> bool {
+        let mk = self.str(k); let mv = self.null(); self.obj_put(obj, mk, mv)
+    }
+    pub fn obj_put_bool(&mut self, obj: MutValId, k: &str, v: bool) -> bool {
+        let mk = self.str(k); let mv = self.bool(v); self.obj_put(obj, mk, mv)
+    }
+    pub fn obj_put_uint(&mut self, obj: MutValId, k: &str, v: u64) -> bool {
+        let mk = self.str(k); let mv = self.uint(v); self.obj_put(obj, mk, mv)
+    }
+    pub fn obj_put_sint(&mut self, obj: MutValId, k: &str, v: i64) -> bool {
+        let mk = self.str(k); let mv = self.sint(v); self.obj_put(obj, mk, mv)
+    }
+    pub fn obj_put_real(&mut self, obj: MutValId, k: &str, v: f64) -> bool {
+        let mk = self.str(k); let mv = self.real(v); self.obj_put(obj, mk, mv)
+    }
+    pub fn obj_put_float(&mut self, obj: MutValId, k: &str, v: f32) -> bool {
+        let mk = self.str(k); let mv = self.float(v); self.obj_put(obj, mk, mv)
+    }
+    pub fn obj_put_str(&mut self, obj: MutValId, k: &str, v: &str) -> bool {
+        let mk = self.str(k); let mv = self.str(v); self.obj_put(obj, mk, mv)
+    }
+    pub fn obj_put_strn(&mut self, obj: MutValId, k: &str, v: &[u8]) -> bool {
+        let mk = self.str(k); let mv = self.strn(v); self.obj_put(obj, mk, mv)
+    }
+    pub fn obj_put_raw(&mut self, obj: MutValId, k: &str, v: &str) -> bool {
+        let mk = self.str(k); let mv = self.raw(v); self.obj_put(obj, mk, mv)
     }
 
     pub fn obj_rename_key(&mut self, obj: MutValId, old_key: &str, new_key: &str) -> bool {
@@ -2169,6 +2940,7 @@ impl MutDoc {
         }
     }
 
+    #[cfg(feature = "writer")]
     pub fn write(&self, flags: WriteFlags) -> Result<String, WriteError> {
         let bytes = self.write_bytes(flags)?;
         String::from_utf8(bytes).map_err(|_| {
@@ -2176,6 +2948,7 @@ impl MutDoc {
         })
     }
 
+    #[cfg(feature = "writer")]
     pub fn write_bytes(&self, flags: WriteFlags) -> Result<Vec<u8>, WriteError> {
         let root = self.root.ok_or_else(|| {
             WriteError::new(WriteErrorCode::InvalidParameter, "mutable document has no root value")
@@ -2183,6 +2956,15 @@ impl MutDoc {
         write_mut_val_to_vec(self, root, flags)
     }
 
+    #[cfg(feature = "writer")]
+    pub fn write_buf(&self, buf: &mut [u8], flags: WriteFlags) -> Result<usize, WriteError> {
+        let root = self.root().ok_or_else(|| {
+            WriteError::new(WriteErrorCode::InvalidValueType, "empty document")
+        })?;
+        self.write_val_buf(root, buf, flags)
+    }
+
+    #[cfg(all(feature = "std", feature = "writer"))]
     pub fn write_file(&self, path: impl AsRef<Path>, flags: WriteFlags) -> Result<(), WriteError> {
         let bytes = self.write_bytes(flags)?;
         let mut f = fs::File::create(path.as_ref()).map_err(|_| {
@@ -2193,6 +2975,7 @@ impl MutDoc {
         })
     }
 
+    #[cfg(all(feature = "std", feature = "writer"))]
     pub fn write_to<W: Write>(&self, mut writer: W, flags: WriteFlags) -> Result<(), WriteError> {
         let bytes = self.write_bytes(flags)?;
         writer.write_all(&bytes).map_err(|_| {
@@ -2200,6 +2983,7 @@ impl MutDoc {
         })
     }
 
+    #[cfg(feature = "writer")]
     pub fn write_val(&self, val: MutValId, flags: WriteFlags) -> Result<String, WriteError> {
         let bytes = self.write_val_bytes(val, flags)?;
         String::from_utf8(bytes).map_err(|_| {
@@ -2207,6 +2991,7 @@ impl MutDoc {
         })
     }
 
+    #[cfg(feature = "writer")]
     pub fn write_val_bytes(&self, val: MutValId, flags: WriteFlags) -> Result<Vec<u8>, WriteError> {
         if (val.0 as usize) >= self.nodes.len() {
             return Err(WriteError::new(
@@ -2217,6 +3002,45 @@ impl MutDoc {
         write_mut_val_to_vec(self, val, flags)
     }
 
+    #[cfg(feature = "writer")]
+    pub fn write_val_buf(
+        &self,
+        val: MutValId,
+        buf: &mut [u8],
+        flags: WriteFlags,
+    ) -> Result<usize, WriteError> {
+        if (val.0 as usize) >= self.nodes.len() {
+            return Err(WriteError::new(
+                WriteErrorCode::InvalidParameter,
+                "invalid mutable value id",
+            ));
+        }
+        let indent = IndentStyle::from_flags(flags);
+        let mut out = SliceOut { buf, pos: 0 };
+        write_mut_val_rec(self, val, flags, indent, 0, &mut out)?;
+        if flags.contains(WriteFlags::NEWLINE_AT_END) {
+            out.push_byte(b'\n')?;
+        }
+        Ok(out.pos)
+    }
+
+    #[cfg(all(feature = "std", feature = "writer"))]
+    pub fn write_val_file(
+        &self,
+        val: MutValId,
+        path: impl AsRef<Path>,
+        flags: WriteFlags,
+    ) -> Result<(), WriteError> {
+        let bytes = self.write_val_bytes(val, flags)?;
+        let mut f = fs::File::create(path.as_ref()).map_err(|_| {
+            WriteError::new(WriteErrorCode::FileOpen, "failed to open file for writing")
+        })?;
+        f.write_all(&bytes).map_err(|_| {
+            WriteError::new(WriteErrorCode::FileWrite, "failed to write to file")
+        })
+    }
+
+    #[cfg(all(feature = "std", feature = "writer"))]
     pub fn write_val_to<W: Write>(
         &self,
         val: MutValId,
@@ -2229,29 +3053,573 @@ impl MutDoc {
         })
     }
 
+    #[cfg(feature = "writer")]
+    pub fn write_number(&self, id: MutValId) -> Result<String, WriteError> {
+        let bytes = self.write_number_bytes(id)?;
+        String::from_utf8(bytes).map_err(|_| {
+            WriteError::new(WriteErrorCode::InvalidString, "invalid UTF-8 in output")
+        })
+    }
+
+    #[cfg(feature = "writer")]
+    pub fn write_number_bytes(&self, id: MutValId) -> Result<Vec<u8>, WriteError> {
+        if (id.0 as usize) >= self.nodes.len() {
+            return Err(WriteError::new(
+                WriteErrorCode::InvalidParameter,
+                "invalid mutable value id",
+            ));
+        }
+        let node = &self.nodes[id.0 as usize];
+        let val = Val { tag: node.tag, uni: node.uni };
+        write_number_bytes(&val)
+    }
+
+    #[cfg(feature = "writer")]
+    pub fn write_number_buf(&self, id: MutValId, buf: &mut [u8]) -> Result<usize, WriteError> {
+        if (id.0 as usize) >= self.nodes.len() {
+            return Err(WriteError::new(
+                WriteErrorCode::InvalidParameter,
+                "invalid mutable value id",
+            ));
+        }
+        let node = &self.nodes[id.0 as usize];
+        let val = Val { tag: node.tag, uni: node.uni };
+        write_number_buf(&val, buf)
+    }
+
+    pub fn arr_iter(&self, arr: MutValId) -> MutArrIter {
+        if !self.is_arr(arr) || self.len(arr) == 0 {
+            MutArrIter {
+                arr,
+                idx: 0,
+                max: 0,
+                cur: MUT_NONE,
+                pre: MUT_NONE,
+            }
+        } else {
+            let max = self.len(arr);
+            let tail = self.nodes[arr.0 as usize].tail;
+            let head = self.nodes[tail as usize].next;
+            MutArrIter {
+                arr,
+                idx: 0,
+                max,
+                cur: head,
+                pre: MUT_NONE,
+            }
+        }
+    }
+
+    pub fn obj_iter(&self, obj: MutValId) -> MutObjIter {
+        if !self.is_obj(obj) || self.len(obj) == 0 {
+            MutObjIter {
+                obj,
+                idx: 0,
+                max: 0,
+                cur: MUT_NONE,
+                pre: MUT_NONE,
+            }
+        } else {
+            let max = self.len(obj);
+            let tail = self.nodes[obj.0 as usize].tail;
+            let head = self.nodes[tail as usize].next;
+            MutObjIter {
+                obj,
+                idx: 0,
+                max,
+                cur: head,
+                pre: MUT_NONE,
+            }
+        }
+    }
+
+}
+
+#[cfg(feature = "utils")]
+impl MutDoc {
     pub fn ptr_get(&self, pointer: &str) -> Result<MutValId, PtrError> {
+        self.ptr_get_n(pointer.as_bytes())
+    }
+
+    pub fn ptr_get_n(&self, pointer: &[u8]) -> Result<MutValId, PtrError> {
         let root = self.root.ok_or(PtrError {
             code: PtrErrorCode::Null,
             msg: "empty document",
             pos: 0,
         })?;
-        ptr_get_mut(self, root, pointer)
+        ptr_get_mut_n(self, root, pointer)
     }
 
     pub fn ptr_set(&mut self, pointer: &str, val: MutValId) -> Result<Option<MutValId>, PtrError> {
-        ptr_set_mut(self, pointer, val)
+        self.ptr_set_n(pointer.as_bytes(), val)
+    }
+
+    pub fn ptr_set_n(&mut self, pointer: &[u8], val: MutValId) -> Result<Option<MutValId>, PtrError> {
+        ptr_set_mut_n(self, pointer, val)
     }
 
     pub fn ptr_add(&mut self, pointer: &str, val: MutValId) -> Result<(), PtrError> {
-        ptr_add_mut(self, pointer, val)
+        self.ptr_add_n(pointer.as_bytes(), val)
+    }
+
+    pub fn ptr_add_n(&mut self, pointer: &[u8], val: MutValId) -> Result<(), PtrError> {
+        ptr_add_mut_n(self, pointer, val)
     }
 
     pub fn ptr_replace(&mut self, pointer: &str, val: MutValId) -> Result<MutValId, PtrError> {
-        ptr_replace_mut(self, pointer, val)
+        self.ptr_replace_n(pointer.as_bytes(), val)
+    }
+
+    pub fn ptr_replace_n(&mut self, pointer: &[u8], val: MutValId) -> Result<MutValId, PtrError> {
+        ptr_replace_mut_n(self, pointer, val)
     }
 
     pub fn ptr_remove(&mut self, pointer: &str) -> Result<MutValId, PtrError> {
-        ptr_remove_mut(self, pointer)
+        self.ptr_remove_n(pointer.as_bytes())
+    }
+
+    pub fn ptr_remove_n(&mut self, pointer: &[u8]) -> Result<MutValId, PtrError> {
+        ptr_remove_mut_n(self, pointer)
+    }
+
+    pub fn ptr_get_ctx(&self, root: MutValId, pointer: &str) -> Result<PtrCtx, PtrError> {
+        self.ptr_get_ctx_n(root, pointer.as_bytes())
+    }
+
+    pub fn ptr_get_ctx_n(&self, root: MutValId, pointer: &[u8]) -> Result<PtrCtx, PtrError> {
+        if (root.0 as usize) >= self.nodes.len() {
+            return Err(PtrError {
+                code: PtrErrorCode::Null,
+                msg: "invalid root value id",
+                pos: 0,
+            });
+        }
+        let tokens = parse_ptr_tokens_bytes(pointer)?;
+        if tokens.is_empty() {
+            return Ok(PtrCtx {
+                parent: None,
+                target: root,
+                key: None,
+                idx: 0,
+            });
+        }
+        let mut parent = None;
+        let mut cur = root;
+        let mut key = None;
+        let mut idx = 0usize;
+        for tok in &tokens {
+            parent = Some(cur);
+            match self.get_type(cur) {
+                Type::Obj => {
+                    let mut found = None;
+                    let mut pair_idx = 0usize;
+                    let mut kcur = self.obj_first_key(cur);
+                    while let Some(kid) = kcur {
+                        if self.str_bytes(kid) == Some(tok.as_slice()) {
+                            let val = MutValId(self.nodes[kid.0 as usize].next);
+                            found = Some((kid, val, pair_idx));
+                            break;
+                        }
+                        pair_idx += 1;
+                        kcur = self.obj_next_key(cur, kid);
+                    }
+                    let (kid, val, pidx) = found.ok_or(PtrError {
+                        code: PtrErrorCode::Resolve,
+                        msg: "object key not found",
+                        pos: 0,
+                    })?;
+                    key = Some(kid);
+                    cur = val;
+                    idx = pidx;
+                }
+                Type::Arr => {
+                    let target_idx = parse_ptr_array_index(tok, 0)?;
+                    let elem = self.arr_get(cur, target_idx).ok_or(PtrError {
+                        code: PtrErrorCode::Resolve,
+                        msg: "array index out of bounds",
+                        pos: 0,
+                    })?;
+                    key = None;
+                    cur = elem;
+                    idx = target_idx;
+                }
+                _ => {
+                    return Err(PtrError {
+                        code: PtrErrorCode::Resolve,
+                        msg: "cannot traverse non-container value",
+                        pos: 0,
+                    });
+                }
+            }
+        }
+        Ok(PtrCtx {
+            parent,
+            target: cur,
+            key,
+            idx,
+        })
+    }
+
+    pub fn ptr_get_doc_ctx(&self, pointer: &str) -> Result<PtrCtx, PtrError> {
+        self.ptr_get_doc_ctx_n(pointer.as_bytes())
+    }
+
+    pub fn ptr_get_doc_ctx_n(&self, pointer: &[u8]) -> Result<PtrCtx, PtrError> {
+        let root = self.root.ok_or(PtrError {
+            code: PtrErrorCode::Null,
+            msg: "empty document",
+            pos: 0,
+        })?;
+        self.ptr_get_ctx_n(root, pointer)
+    }
+
+    pub fn ptr_ctx_append(&mut self, ctx: &PtrCtx, key: Option<MutValId>, val: MutValId) -> bool {
+        if (ctx.target.0 as usize) >= self.nodes.len() || (val.0 as usize) >= self.nodes.len() {
+            return false;
+        }
+        if self.is_arr(ctx.target) && key.is_none() {
+            return self.arr_append(ctx.target, val);
+        }
+        if self.is_obj(ctx.target) {
+            if let Some(k) = key {
+                if (k.0 as usize) < self.nodes.len() {
+                    return self.obj_add(ctx.target, k, val);
+                }
+            }
+        }
+        false
+    }
+
+    pub fn ptr_ctx_replace(&mut self, ctx: &mut PtrCtx, val: MutValId) -> Option<MutValId> {
+        if (ctx.target.0 as usize) >= self.nodes.len() || (val.0 as usize) >= self.nodes.len() {
+            return None;
+        }
+        let Some(parent) = ctx.parent else {
+            if self.root == Some(ctx.target) {
+                let old = ctx.target;
+                self.root = Some(val);
+                ctx.target = val;
+                return Some(old);
+            }
+            return None;
+        };
+        if (parent.0 as usize) >= self.nodes.len() {
+            return None;
+        }
+        let old = ctx.target;
+        match self.get_type(parent) {
+            Type::Arr => {
+                let len = self.len(parent);
+                if len == 0 {
+                    return None;
+                }
+                if len == 1 {
+                    if self.nodes[parent.0 as usize].tail != old.0 {
+                        return None;
+                    }
+                    self.nodes[val.0 as usize].next = val.0;
+                    self.nodes[val.0 as usize].prev = val.0;
+                    self.nodes[parent.0 as usize].tail = val.0;
+                } else {
+                    let next = self.nodes[old.0 as usize].next;
+                    let prev = self.nodes[old.0 as usize].prev;
+                    if next == MUT_NONE || prev == MUT_NONE {
+                        return None;
+                    }
+                    self.nodes[val.0 as usize].next = next;
+                    self.nodes[val.0 as usize].prev = prev;
+                    self.nodes[prev as usize].next = val.0;
+                    self.nodes[next as usize].prev = val.0;
+                    if self.nodes[parent.0 as usize].tail == old.0 {
+                        self.nodes[parent.0 as usize].tail = val.0;
+                    }
+                }
+                self.nodes[old.0 as usize].next = MUT_NONE;
+                self.nodes[old.0 as usize].prev = MUT_NONE;
+                ctx.target = val;
+                Some(old)
+            }
+            Type::Obj => {
+                let kid = ctx.key?;
+                if (kid.0 as usize) >= self.nodes.len() {
+                    return None;
+                }
+                let len = self.len(parent);
+                if len == 0 || self.nodes[kid.0 as usize].next != old.0 {
+                    return None;
+                }
+                if len == 1 {
+                    self.nodes[kid.0 as usize].next = val.0;
+                    self.nodes[val.0 as usize].prev = kid.0;
+                    self.nodes[val.0 as usize].next = kid.0;
+                    self.nodes[kid.0 as usize].prev = val.0;
+                    self.nodes[parent.0 as usize].tail = val.0;
+                } else {
+                    let next_after = self.nodes[old.0 as usize].next;
+                    if next_after == MUT_NONE {
+                        return None;
+                    }
+                    self.nodes[kid.0 as usize].next = val.0;
+                    self.nodes[val.0 as usize].prev = kid.0;
+                    self.nodes[val.0 as usize].next = next_after;
+                    self.nodes[next_after as usize].prev = val.0;
+                    if self.nodes[parent.0 as usize].tail == old.0 {
+                        self.nodes[parent.0 as usize].tail = val.0;
+                    }
+                }
+                self.nodes[old.0 as usize].next = MUT_NONE;
+                self.nodes[old.0 as usize].prev = MUT_NONE;
+                ctx.target = val;
+                Some(old)
+            }
+            _ => None,
+        }
+    }
+
+    pub fn ptr_ctx_remove(&mut self, ctx: &PtrCtx) -> Option<MutValId> {
+        if (ctx.target.0 as usize) >= self.nodes.len() {
+            return None;
+        }
+        let Some(parent) = ctx.parent else {
+            if self.root == Some(ctx.target) {
+                self.root = None;
+                return Some(ctx.target);
+            }
+            return None;
+        };
+        if (parent.0 as usize) >= self.nodes.len() {
+            return None;
+        }
+        let target = ctx.target;
+        match self.get_type(parent) {
+            Type::Arr => {
+                let len = self.len(parent);
+                if len == 0 {
+                    return None;
+                }
+                if len == 1 {
+                    if self.nodes[parent.0 as usize].tail != target.0 {
+                        return None;
+                    }
+                    self.nodes[parent.0 as usize].tail = MUT_NONE;
+                } else {
+                    let next = self.nodes[target.0 as usize].next;
+                    let prev = self.nodes[target.0 as usize].prev;
+                    if next == MUT_NONE || prev == MUT_NONE {
+                        return None;
+                    }
+                    self.nodes[prev as usize].next = next;
+                    self.nodes[next as usize].prev = prev;
+                    if self.nodes[parent.0 as usize].tail == target.0 {
+                        self.nodes[parent.0 as usize].tail = prev;
+                    }
+                }
+                self.nodes[target.0 as usize].next = MUT_NONE;
+                self.nodes[target.0 as usize].prev = MUT_NONE;
+                self.set_container_len(parent, len - 1);
+                Some(target)
+            }
+            Type::Obj => {
+                let kid = ctx.key?;
+                if (kid.0 as usize) >= self.nodes.len() {
+                    return None;
+                }
+                let len = self.len(parent);
+                if len == 0 || self.nodes[kid.0 as usize].next != target.0 {
+                    return None;
+                }
+                if len == 1 {
+                    self.nodes[parent.0 as usize].tail = MUT_NONE;
+                } else {
+                    let prev_val = self.nodes[kid.0 as usize].prev;
+                    let next_key = self.nodes[target.0 as usize].next;
+                    if prev_val == MUT_NONE || next_key == MUT_NONE {
+                        return None;
+                    }
+                    self.nodes[prev_val as usize].next = next_key;
+                    self.nodes[next_key as usize].prev = prev_val;
+                    if self.nodes[parent.0 as usize].tail == target.0 {
+                        self.nodes[parent.0 as usize].tail = prev_val;
+                    }
+                }
+                self.nodes[kid.0 as usize].next = MUT_NONE;
+                self.nodes[kid.0 as usize].prev = MUT_NONE;
+                self.nodes[target.0 as usize].next = MUT_NONE;
+                self.nodes[target.0 as usize].prev = MUT_NONE;
+                self.set_container_len(parent, len - 1);
+                Some(target)
+            }
+            _ => None,
+        }
+    }
+
+    pub fn ptr_get_from(&self, root: MutValId, pointer: &str) -> Result<MutValId, PtrError> {
+        self.ptr_get_from_n(root, pointer.as_bytes())
+    }
+
+    pub fn ptr_get_from_n(&self, root: MutValId, pointer: &[u8]) -> Result<MutValId, PtrError> {
+        if (root.0 as usize) >= self.nodes.len() {
+            return Err(PtrError {
+                code: PtrErrorCode::Null,
+                msg: "invalid root value id",
+                pos: 0,
+            });
+        }
+        ptr_get_mut_n(self, root, pointer)
+    }
+
+    pub fn ptr_set_from(
+        &mut self,
+        root: MutValId,
+        pointer: &str,
+        val: MutValId,
+    ) -> Result<Option<MutValId>, PtrError> {
+        self.ptr_set_from_n(root, pointer.as_bytes(), val)
+    }
+
+    pub fn ptr_set_from_n(
+        &mut self,
+        root: MutValId,
+        pointer: &[u8],
+        val: MutValId,
+    ) -> Result<Option<MutValId>, PtrError> {
+        if (root.0 as usize) >= self.nodes.len() {
+            return Err(PtrError {
+                code: PtrErrorCode::Null,
+                msg: "invalid root value id",
+                pos: 0,
+            });
+        }
+        let tokens = parse_ptr_tokens_bytes(pointer)?;
+        if tokens.is_empty() {
+            if self.root == Some(root) {
+                let old = self.root;
+                self.root = Some(val);
+                return Ok(old);
+            }
+            return Err(PtrError {
+                code: PtrErrorCode::Resolve,
+                msg: "cannot mutate non-root target via empty pointer",
+                pos: 0,
+            });
+        }
+        let parent = ptr_resolve_parent_from(self, root, &tokens[..tokens.len() - 1])?;
+        ptr_set_at_parent(self, parent, &tokens[tokens.len() - 1], val)
+    }
+
+    pub fn ptr_add_from(
+        &mut self,
+        root: MutValId,
+        pointer: &str,
+        val: MutValId,
+    ) -> Result<(), PtrError> {
+        self.ptr_add_from_n(root, pointer.as_bytes(), val)
+    }
+
+    pub fn ptr_add_from_n(
+        &mut self,
+        root: MutValId,
+        pointer: &[u8],
+        val: MutValId,
+    ) -> Result<(), PtrError> {
+        if (root.0 as usize) >= self.nodes.len() {
+            return Err(PtrError {
+                code: PtrErrorCode::Null,
+                msg: "invalid root value id",
+                pos: 0,
+            });
+        }
+        let tokens = parse_ptr_tokens_bytes(pointer)?;
+        if tokens.is_empty() {
+            if self.root == Some(root) {
+                self.root = Some(val);
+                return Ok(());
+            }
+            return Err(PtrError {
+                code: PtrErrorCode::Resolve,
+                msg: "cannot mutate non-root target via empty pointer",
+                pos: 0,
+            });
+        }
+        let parent = ptr_resolve_parent_from(self, root, &tokens[..tokens.len() - 1])?;
+        ptr_add_at_parent(self, parent, &tokens[tokens.len() - 1], val)
+    }
+
+    pub fn ptr_replace_from(
+        &mut self,
+        root: MutValId,
+        pointer: &str,
+        val: MutValId,
+    ) -> Result<MutValId, PtrError> {
+        self.ptr_replace_from_n(root, pointer.as_bytes(), val)
+    }
+
+    pub fn ptr_replace_from_n(
+        &mut self,
+        root: MutValId,
+        pointer: &[u8],
+        val: MutValId,
+    ) -> Result<MutValId, PtrError> {
+        if (root.0 as usize) >= self.nodes.len() {
+            return Err(PtrError {
+                code: PtrErrorCode::Null,
+                msg: "invalid root value id",
+                pos: 0,
+            });
+        }
+        let tokens = parse_ptr_tokens_bytes(pointer)?;
+        if tokens.is_empty() {
+            if self.root == Some(root) {
+                self.root = Some(val);
+                return Ok(root);
+            }
+            return Err(PtrError {
+                code: PtrErrorCode::Resolve,
+                msg: "cannot mutate non-root target via empty pointer",
+                pos: 0,
+            });
+        }
+        let parent = ptr_resolve_parent_from(self, root, &tokens[..tokens.len() - 1])?;
+        ptr_replace_at_parent(self, parent, &tokens[tokens.len() - 1], val)
+    }
+
+    pub fn ptr_remove_from(
+        &mut self,
+        root: MutValId,
+        pointer: &str,
+    ) -> Result<MutValId, PtrError> {
+        self.ptr_remove_from_n(root, pointer.as_bytes())
+    }
+
+    pub fn ptr_remove_from_n(
+        &mut self,
+        root: MutValId,
+        pointer: &[u8],
+    ) -> Result<MutValId, PtrError> {
+        if (root.0 as usize) >= self.nodes.len() {
+            return Err(PtrError {
+                code: PtrErrorCode::Null,
+                msg: "invalid root value id",
+                pos: 0,
+            });
+        }
+        let tokens = parse_ptr_tokens_bytes(pointer)?;
+        if tokens.is_empty() {
+            if self.root == Some(root) {
+                return Err(PtrError {
+                    code: PtrErrorCode::Resolve,
+                    msg: "cannot remove root document",
+                    pos: 0,
+                });
+            }
+            return Err(PtrError {
+                code: PtrErrorCode::Resolve,
+                msg: "cannot mutate non-root target via empty pointer",
+                pos: 0,
+            });
+        }
+        let parent = ptr_resolve_parent_from(self, root, &tokens[..tokens.len() - 1])?;
+        ptr_remove_at_parent(self, parent, &tokens[tokens.len() - 1])
     }
 
     pub fn patch(&mut self, patch_doc: &Doc) -> Result<(), PatchError> {
@@ -2261,56 +3629,371 @@ impl MutDoc {
     pub fn merge_patch(&mut self, patch_val: &ValRef<'_>) -> bool {
         json_merge_patch(self, patch_val)
     }
+
+    pub fn mut_patch(&mut self, patch_doc: &MutDoc, patch_root: MutValId) -> Result<(), PatchError> {
+        json_mut_patch(self, patch_doc, patch_root)
+    }
+
+    pub fn mut_merge_patch(&mut self, patch_doc: &MutDoc, patch_root: MutValId) -> bool {
+        json_mut_merge_patch(self, patch_doc, patch_root)
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct MutArrIter {
+    arr: MutValId,
+    idx: usize,
+    max: usize,
+    cur: u32,
+    pre: u32,
+}
+
+impl MutArrIter {
+    pub fn has_next(&self) -> bool {
+        self.idx < self.max
+    }
+
+    pub fn next(&mut self, doc: &MutDoc) -> Option<MutValId> {
+        if self.idx >= self.max || self.cur == MUT_NONE {
+            return None;
+        }
+        let val = MutValId(self.cur);
+        self.pre = self.cur;
+        self.cur = doc.nodes[self.cur as usize].next;
+        self.idx += 1;
+        Some(val)
+    }
+
+    pub fn remove(&mut self, doc: &mut MutDoc) -> Option<MutValId> {
+        if self.pre == MUT_NONE {
+            return None;
+        }
+        let target = self.pre;
+        let len = doc.len(self.arr);
+        if len == 0 {
+            return None;
+        }
+        if len == 1 {
+            doc.nodes[self.arr.0 as usize].tail = MUT_NONE;
+            self.cur = MUT_NONE;
+        } else {
+            let next = doc.nodes[target as usize].next;
+            let prev = doc.nodes[target as usize].prev;
+            doc.nodes[prev as usize].next = next;
+            doc.nodes[next as usize].prev = prev;
+            if doc.nodes[self.arr.0 as usize].tail == target {
+                doc.nodes[self.arr.0 as usize].tail = prev;
+            }
+        }
+        doc.nodes[target as usize].next = MUT_NONE;
+        doc.nodes[target as usize].prev = MUT_NONE;
+        doc.set_container_len(self.arr, len - 1);
+        self.max -= 1;
+        self.idx -= 1;
+        self.pre = MUT_NONE;
+        Some(MutValId(target))
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct MutObjIter {
+    obj: MutValId,
+    idx: usize,
+    max: usize,
+    cur: u32,
+    pre: u32,
+}
+
+impl MutObjIter {
+    pub fn has_next(&self) -> bool {
+        self.idx < self.max
+    }
+
+    pub fn next(&mut self, doc: &MutDoc) -> Option<(MutValId, MutValId)> {
+        if self.idx >= self.max || self.cur == MUT_NONE {
+            return None;
+        }
+        let kid = MutValId(self.cur);
+        let vid_raw = doc.nodes[self.cur as usize].next;
+        let vid = MutValId(vid_raw);
+        self.pre = self.cur;
+        self.cur = doc.nodes[vid_raw as usize].next;
+        self.idx += 1;
+        Some((kid, vid))
+    }
+
+    pub fn remove(&mut self, doc: &mut MutDoc) -> Option<(MutValId, MutValId)> {
+        if self.pre == MUT_NONE {
+            return None;
+        }
+        let kid = self.pre;
+        let vid = doc.nodes[kid as usize].next;
+        let len = doc.len(self.obj);
+        if len == 0 {
+            return None;
+        }
+        if len == 1 {
+            doc.nodes[self.obj.0 as usize].tail = MUT_NONE;
+            self.cur = MUT_NONE;
+        } else {
+            let prev_val = doc.nodes[kid as usize].prev;
+            let next_key = doc.nodes[vid as usize].next;
+            doc.nodes[prev_val as usize].next = next_key;
+            doc.nodes[next_key as usize].prev = prev_val;
+            if doc.nodes[self.obj.0 as usize].tail == vid {
+                doc.nodes[self.obj.0 as usize].tail = prev_val;
+            }
+        }
+        doc.nodes[kid as usize].next = MUT_NONE;
+        doc.nodes[kid as usize].prev = MUT_NONE;
+        doc.nodes[vid as usize].next = MUT_NONE;
+        doc.nodes[vid as usize].prev = MUT_NONE;
+        doc.set_container_len(self.obj, len - 1);
+        self.max -= 1;
+        self.idx -= 1;
+        self.pre = MUT_NONE;
+        Some((MutValId(kid), MutValId(vid)))
+    }
+
+    pub fn get(&mut self, doc: &MutDoc, key: &str) -> Option<MutValId> {
+        self.get_n(doc, key.as_bytes())
+    }
+
+    pub fn get_n(&mut self, doc: &MutDoc, key: &[u8]) -> Option<MutValId> {
+        if self.max == 0 {
+            return None;
+        }
+        let mut idx = self.idx;
+        let mut cur = if self.cur == MUT_NONE {
+            let tail = doc.nodes[self.obj.0 as usize].tail;
+            if tail == MUT_NONE {
+                return None;
+            }
+            doc.nodes[tail as usize].next
+        } else {
+            self.cur
+        };
+        for _ in 0..self.max {
+            if idx >= self.max {
+                idx = 0;
+            }
+            let kid = MutValId(cur);
+            let vid = MutValId(doc.nodes[cur as usize].next);
+            let next_key = doc.nodes[vid.0 as usize].next;
+            if doc.str_bytes(kid) == Some(key) {
+                self.pre = cur;
+                self.cur = next_key;
+                self.idx = idx + 1;
+                return Some(vid);
+            }
+            cur = next_key;
+            idx += 1;
+        }
+        None
+    }
 }
 
 // ============================================================================
 // JSON Reader (RFC 8259 + JSON5 / vzjson Extensions)
 // ============================================================================
 
-const MAX_READ_DEPTH: usize = 1024;
+#[cfg(all(feature = "simd", target_arch = "x86_64", any(feature = "reader", feature = "writer")))]
+mod simd_impl {
+    use core::arch::x86_64::*;
 
-#[derive(Copy, Clone, Debug)]
-struct CtnFrame {
-    val_idx: usize,
-    is_obj: bool,
-    count: usize,
-}
-
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-enum IncrPhase {
-    Init,
-    ExpectValue,
-    AfterValue,
-    Trailer,
-}
-
-enum SrcBuf<'a> {
-    Slice(&'a [u8]),
-    Insitu(Vec<u8>),
-}
-
-impl<'a> SrcBuf<'a> {
-    #[inline(always)]
-    fn as_slice(&self) -> &[u8] {
-        match self {
-            SrcBuf::Slice(s) => s,
-            SrcBuf::Insitu(v) => v.as_slice(),
+    // SAFETY: Caller guarantees `x86_64` SSE2 (baseline). Loop guard `p + 16 <= bytes.len()` ensures
+    // `bytes.as_ptr().add(p)` stays within `bytes`'s allocation and `_mm_loadu_si128` performs an
+    // unaligned 16-byte load (alignment 1).
+    #[target_feature(enable = "sse2")]
+    pub(super) unsafe fn scan_str_ascii_sse2(
+        bytes: &[u8],
+        mut p: usize,
+        quote: u8,
+        mut has_slash: bool,
+    ) -> (usize, bool) {
+        let hi_thresh = _mm_set1_epi8(0x20);
+        let q_vec = _mm_set1_epi8(quote as i8);
+        let bs_vec = _mm_set1_epi8(b'\\' as i8);
+        let sl_vec = _mm_set1_epi8(b'/' as i8);
+        while p + 16 <= bytes.len() {
+            let v = _mm_loadu_si128(bytes.as_ptr().add(p).cast());
+            let ctrl_or_hi = _mm_cmpgt_epi8(hi_thresh, v);
+            let eq_q = _mm_cmpeq_epi8(v, q_vec);
+            let eq_bs = _mm_cmpeq_epi8(v, bs_vec);
+            let eq_sl = _mm_cmpeq_epi8(v, sl_vec);
+            let stop = _mm_or_si128(ctrl_or_hi, _mm_or_si128(eq_q, eq_bs));
+            let stop_mask = _mm_movemask_epi8(stop) as u32;
+            let sl_mask = _mm_movemask_epi8(eq_sl) as u32;
+            if stop_mask != 0 {
+                let idx = stop_mask.trailing_zeros() as usize;
+                if sl_mask != 0 && (sl_mask.trailing_zeros() as usize) < idx {
+                    has_slash = true;
+                }
+                return (p + idx, has_slash);
+            }
+            if sl_mask != 0 {
+                has_slash = true;
+            }
+            p += 16;
         }
+        let (tail_p, tail_slash) = super::swar_scan_str_ascii(bytes, p, quote);
+        (tail_p, has_slash || tail_slash)
     }
 
-    #[inline(always)]
-    fn is_insitu(&self) -> bool {
-        matches!(self, SrcBuf::Insitu(_))
-    }
-
-    #[inline(always)]
-    fn write_byte(&mut self, idx: usize, b: u8) {
-        if let SrcBuf::Insitu(v) = self {
-            v[idx] = b;
+    // SAFETY: Caller guarantees runtime AVX2 support (`is_x86_feature_detected!("avx2")`).
+    // Loop guard `p + 32 <= bytes.len()` ensures `bytes.as_ptr().add(p)` is in-bounds for an
+    // unaligned 32-byte `_mm256_loadu_si256` load (alignment 1), and SSE2 tail fallback is valid.
+    #[cfg(not(miri))]
+    #[target_feature(enable = "avx2")]
+    unsafe fn scan_str_ascii_avx2(
+        bytes: &[u8],
+        mut p: usize,
+        quote: u8,
+    ) -> (usize, bool) {
+        let hi_thresh = _mm256_set1_epi8(0x20);
+        let q_vec = _mm256_set1_epi8(quote as i8);
+        let bs_vec = _mm256_set1_epi8(b'\\' as i8);
+        let sl_vec = _mm256_set1_epi8(b'/' as i8);
+        let mut has_slash = false;
+        while p + 32 <= bytes.len() {
+            let v = _mm256_loadu_si256(bytes.as_ptr().add(p).cast());
+            let ctrl_or_hi = _mm256_cmpgt_epi8(hi_thresh, v);
+            let eq_q = _mm256_cmpeq_epi8(v, q_vec);
+            let eq_bs = _mm256_cmpeq_epi8(v, bs_vec);
+            let eq_sl = _mm256_cmpeq_epi8(v, sl_vec);
+            let stop = _mm256_or_si256(ctrl_or_hi, _mm256_or_si256(eq_q, eq_bs));
+            let stop_mask = _mm256_movemask_epi8(stop) as u32;
+            let sl_mask = _mm256_movemask_epi8(eq_sl) as u32;
+            if stop_mask != 0 {
+                let idx = stop_mask.trailing_zeros() as usize;
+                if sl_mask != 0 && (sl_mask.trailing_zeros() as usize) < idx {
+                    has_slash = true;
+                }
+                return (p + idx, has_slash);
+            }
+            if sl_mask != 0 {
+                has_slash = true;
+            }
+            p += 32;
         }
+        scan_str_ascii_sse2(bytes, p, quote, has_slash)
+    }
+
+    #[inline]
+    pub(super) fn scan_str_ascii_x86_64(bytes: &[u8], p: usize, quote: u8) -> (usize, bool) {
+        #[cfg(all(feature = "std", not(miri)))]
+        {
+            if std::is_x86_feature_detected!("avx2") {
+                // SAFETY: `is_x86_feature_detected!("avx2")` confirmed AVX2 support at runtime.
+                return unsafe { scan_str_ascii_avx2(bytes, p, quote) };
+            }
+        }
+        // SAFETY: SSE2 is baseline on `x86_64`; `scan_str_ascii_sse2` checks `p + 16 <= bytes.len()`.
+        unsafe { scan_str_ascii_sse2(bytes, p, quote, false) }
+    }
+
+    // SAFETY: Caller guarantees `x86_64` SSE2 (baseline). Loop guard `p + 16 <= bytes.len()` ensures
+    // `bytes.as_ptr().add(p)` stays within `bytes`'s allocation for an unaligned `_mm_loadu_si128` load.
+    #[cfg(feature = "reader")]
+    #[target_feature(enable = "sse2")]
+    unsafe fn skip_ws_sse2(bytes: &[u8], mut p: usize) -> usize {
+        let v_sp = _mm_set1_epi8(b' ' as i8);
+        let v_tab = _mm_set1_epi8(b'\t' as i8);
+        let v_nl = _mm_set1_epi8(b'\n' as i8);
+        let v_cr = _mm_set1_epi8(b'\r' as i8);
+        while p + 16 <= bytes.len() {
+            let v = _mm_loadu_si128(bytes.as_ptr().add(p).cast());
+            let ws = _mm_or_si128(
+                _mm_or_si128(_mm_cmpeq_epi8(v, v_sp), _mm_cmpeq_epi8(v, v_tab)),
+                _mm_or_si128(_mm_cmpeq_epi8(v, v_nl), _mm_cmpeq_epi8(v, v_cr)),
+            );
+            let non_ws = (!(_mm_movemask_epi8(ws) as u32)) & 0xFFFF;
+            if non_ws != 0 {
+                return p + (non_ws.trailing_zeros() as usize);
+            }
+            p += 16;
+        }
+        p
+    }
+
+    // SAFETY: Caller guarantees runtime AVX2 support (`is_x86_feature_detected!("avx2")`).
+    // Loop guard `p + 32 <= bytes.len()` ensures `bytes.as_ptr().add(p)` is in-bounds for an
+    // unaligned 32-byte `_mm256_loadu_si256` load (alignment 1), and SSE2 tail fallback is valid.
+    #[cfg(all(feature = "reader", not(miri)))]
+    #[target_feature(enable = "avx2")]
+    unsafe fn skip_ws_avx2(bytes: &[u8], mut p: usize) -> usize {
+        let v_sp = _mm256_set1_epi8(b' ' as i8);
+        let v_tab = _mm256_set1_epi8(b'\t' as i8);
+        let v_nl = _mm256_set1_epi8(b'\n' as i8);
+        let v_cr = _mm256_set1_epi8(b'\r' as i8);
+        while p + 32 <= bytes.len() {
+            let v = _mm256_loadu_si256(bytes.as_ptr().add(p).cast());
+            let ws = _mm256_or_si256(
+                _mm256_or_si256(_mm256_cmpeq_epi8(v, v_sp), _mm256_cmpeq_epi8(v, v_tab)),
+                _mm256_or_si256(_mm256_cmpeq_epi8(v, v_nl), _mm256_cmpeq_epi8(v, v_cr)),
+            );
+            let non_ws = !(_mm256_movemask_epi8(ws) as u32);
+            if non_ws != 0 {
+                return p + (non_ws.trailing_zeros() as usize);
+            }
+            p += 32;
+        }
+        skip_ws_sse2(bytes, p)
+    }
+
+    #[cfg(feature = "reader")]
+    #[inline]
+    pub(super) fn skip_ws_x86_64(bytes: &[u8], p: usize) -> usize {
+        #[cfg(all(feature = "std", not(miri)))]
+        {
+            if std::is_x86_feature_detected!("avx2") {
+                // SAFETY: `is_x86_feature_detected!("avx2")` confirmed AVX2 support at runtime.
+                return unsafe { skip_ws_avx2(bytes, p) };
+            }
+        }
+        // SAFETY: SSE2 is baseline on `x86_64`; `skip_ws_sse2` checks `p + 16 <= bytes.len()`.
+        unsafe { skip_ws_sse2(bytes, p) }
     }
 }
 
+#[cfg(any(feature = "reader", feature = "writer"))]
+#[inline(always)]
+fn scan_str_ascii(bytes: &[u8], p: usize, quote: u8) -> (usize, bool) {
+    #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+    {
+        simd_impl::scan_str_ascii_x86_64(bytes, p, quote)
+    }
+    #[cfg(not(all(feature = "simd", target_arch = "x86_64")))]
+    {
+        swar_scan_str_ascii(bytes, p, quote)
+    }
+}
+
+#[cfg(feature = "reader")]
+#[inline(always)]
+fn skip_ws_fast(bytes: &[u8], mut p: usize) -> usize {
+    #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+    {
+        p = simd_impl::skip_ws_x86_64(bytes, p);
+    }
+    let len = bytes.len();
+    while p + 8 <= len {
+        let chunk = u64::from_le_bytes([
+            bytes[p], bytes[p + 1], bytes[p + 2], bytes[p + 3],
+            bytes[p + 4], bytes[p + 5], bytes[p + 6], bytes[p + 7],
+        ]);
+        if chunk != 0x2020_2020_2020_2020 {
+            break;
+        }
+        p += 8;
+    }
+    while p < len && is_ws_std(bytes[p]) {
+        p += 1;
+    }
+    p
+}
+
+#[cfg(any(feature = "reader", feature = "writer"))]
 #[inline]
 fn swar_scan_str_ascii(bytes: &[u8], mut p: usize, quote: u8) -> (usize, bool) {
     let q_mask = u64::from_le_bytes([quote; 8]);
@@ -2348,8 +4031,58 @@ fn swar_scan_str_ascii(bytes: &[u8], mut p: usize, quote: u8) -> (usize, bool) {
     (p, has_slash)
 }
 
+#[cfg(feature = "reader")]
+mod reader_impl {
+use super::*;
+
+pub(super) const MAX_READ_DEPTH: usize = 1024;
+
+#[derive(Copy, Clone, Debug)]
+pub(super) struct CtnFrame {
+    pub(super) val_idx: usize,
+    pub(super) is_obj: bool,
+    pub(super) count: usize,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum IncrPhase {
+    Init,
+    ExpectValue,
+    AfterValue,
+    Trailer,
+}
+
+pub(super) enum SrcBuf<'a> {
+    Slice(&'a [u8]),
+    Insitu(Vec<u8>),
+}
+
+impl<'a> SrcBuf<'a> {
+    #[inline(always)]
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            SrcBuf::Slice(s) => s,
+            SrcBuf::Insitu(v) => v.as_slice(),
+        }
+    }
+
+    #[inline(always)]
+    fn is_insitu(&self) -> bool {
+        matches!(self, SrcBuf::Insitu(_))
+    }
+
+    #[inline(always)]
+    fn write_byte(&mut self, idx: usize, b: u8) {
+        if let SrcBuf::Insitu(v) = self {
+            v[idx] = b;
+        }
+    }
+}
+
+// swar_scan_str_ascii moved to parent module
+
 #[inline]
-fn swar_parse_8_digits(bytes: &[u8]) -> Option<u64> {
+pub(super) fn swar_parse_8_digits(bytes: &[u8]) -> Option<u64> {
     if bytes.len() < 8 {
         return None;
     }
@@ -2371,7 +4104,7 @@ fn swar_parse_8_digits(bytes: &[u8]) -> Option<u64> {
 }
 
 #[inline]
-fn swar_parse_4_digits(bytes: &[u8]) -> Option<u32> {
+pub(super) fn swar_parse_4_digits(bytes: &[u8]) -> Option<u32> {
     if bytes.len() < 4 {
         return None;
     }
@@ -2388,15 +4121,15 @@ fn swar_parse_4_digits(bytes: &[u8]) -> Option<u32> {
     Some(d)
 }
 
-struct Reader<'a> {
-    src: SrcBuf<'a>,
-    pos: usize,
-    flags: ReadFlags,
-    vals: Vec<Val>,
-    str_buf: Vec<u8>,
-    stack: Vec<CtnFrame>,
-    incr_mode: bool,
-    is_final: bool,
+pub(super) struct Reader<'a> {
+    pub(super) src: SrcBuf<'a>,
+    pub(super) pos: usize,
+    pub(super) flags: ReadFlags,
+    pub(super) vals: Vec<Val>,
+    pub(super) str_buf: Vec<u8>,
+    pub(super) stack: Vec<CtnFrame>,
+    pub(super) incr_mode: bool,
+    pub(super) is_final: bool,
 }
 
 #[inline]
@@ -2541,25 +4274,12 @@ impl<'a> Reader<'a> {
 
     /// Skip whitespace and optional comments.
     fn skip_ws(&mut self) -> Result<(), ReadError> {
-        let ext_ws = self.flags.contains(ReadFlags::ALLOW_EXT_WHITESPACE);
-        let comments = self.flags.contains(ReadFlags::ALLOW_COMMENTS);
+        let ext_ws = self.flags.allow_non_standard(ReadFlags::ALLOW_EXT_WHITESPACE);
+        let comments = self.flags.allow_non_standard(ReadFlags::ALLOW_COMMENTS);
         loop {
             let s = self.src();
+            let p = skip_ws_fast(s, self.pos);
             let len = s.len();
-            let mut p = self.pos;
-            while p + 8 <= len {
-                let chunk = u64::from_le_bytes([
-                    s[p], s[p + 1], s[p + 2], s[p + 3],
-                    s[p + 4], s[p + 5], s[p + 6], s[p + 7],
-                ]);
-                if chunk != 0x2020_2020_2020_2020 {
-                    break;
-                }
-                p += 8;
-            }
-            while p < len && is_ws_std(s[p]) {
-                p += 1;
-            }
             self.pos = p;
             if p >= len {
                 return Ok(());
@@ -2575,7 +4295,7 @@ impl<'a> Reader<'a> {
                     continue;
                 }
                 if b >= 0xE0 {
-                    if let Some(s) = std::str::from_utf8(&self.src()[self.pos..]).ok() {
+                    if let Some(s) = core::str::from_utf8(&self.src()[self.pos..]).ok() {
                         if let Some(ch) = s.chars().next() {
                             if ch == '\u{2028}' || ch == '\u{2029}' || ch == '\u{FEFF}' || ch.is_whitespace() {
                                 self.pos += ch.len_utf8();
@@ -2621,7 +4341,7 @@ impl<'a> Reader<'a> {
         }
     }
 
-    fn parse(&mut self) -> Result<Doc, ReadError> {
+    pub(super) fn parse(&mut self) -> Result<Doc, ReadError> {
         if self.src().is_empty() {
             return Err(ReadError::new(
                 ReadErrorCode::InvalidParameter,
@@ -2630,7 +4350,7 @@ impl<'a> Reader<'a> {
             ));
         }
 
-        if self.flags.contains(ReadFlags::ALLOW_BOM)
+        if self.flags.allow_non_standard(ReadFlags::ALLOW_BOM)
             && self.src().len() >= 3
             && self.src()[0] == 0xEF
             && self.src()[1] == 0xBB
@@ -2656,12 +4376,12 @@ impl<'a> Reader<'a> {
             }
         }
 
-        let buf = match std::mem::replace(&mut self.src, SrcBuf::Slice(&[])) {
+        let buf = match core::mem::replace(&mut self.src, SrcBuf::Slice(&[])) {
             SrcBuf::Insitu(v) => v,
-            SrcBuf::Slice(_) => std::mem::take(&mut self.str_buf),
+            SrcBuf::Slice(_) => core::mem::take(&mut self.str_buf),
         };
         Ok(Doc {
-            vals: std::mem::take(&mut self.vals),
+            vals: core::mem::take(&mut self.vals),
             buf,
             read_size: self.pos,
         })
@@ -2715,7 +4435,7 @@ impl<'a> Reader<'a> {
                     let v = self.read_string(b'"')?;
                     self.vals.push(v);
                 }
-                b'\'' if self.flags.contains(ReadFlags::ALLOW_SINGLE_QUOTED_STR) => {
+                b'\'' if self.flags.allow_non_standard(ReadFlags::ALLOW_SINGLE_QUOTED_STR) => {
                     let v = self.read_string(b'\'')?;
                     self.vals.push(v);
                 }
@@ -2728,7 +4448,7 @@ impl<'a> Reader<'a> {
                     self.vals.push(Val { tag: TAG_FALSE, uni: 0 });
                 }
                 b'n' => {
-                    if self.flags.contains(ReadFlags::ALLOW_INF_AND_NAN) {
+                    if self.flags.allow_non_standard(ReadFlags::ALLOW_INF_AND_NAN) {
                         if self.pos + 1 >= self.src().len() {
                             return Err(self.eof_err("unexpected end in literal"));
                         }
@@ -2748,11 +4468,11 @@ impl<'a> Reader<'a> {
                     let v = self.read_number()?;
                     self.vals.push(v);
                 }
-                b'+' | b'.' if self.flags.contains(ReadFlags::ALLOW_EXT_NUMBER) => {
+                b'+' | b'.' if self.flags.allow_non_standard(ReadFlags::ALLOW_EXT_NUMBER) => {
                     let v = self.read_number()?;
                     self.vals.push(v);
                 }
-                b'I' | b'i' | b'N' if self.flags.contains(ReadFlags::ALLOW_INF_AND_NAN) => {
+                b'I' | b'i' | b'N' if self.flags.allow_non_standard(ReadFlags::ALLOW_INF_AND_NAN) => {
                     let v = self.read_inf_or_nan(false)?;
                     self.vals.push(v);
                 }
@@ -2784,7 +4504,7 @@ impl<'a> Reader<'a> {
                     }
                     let next_b = self.src()[self.pos];
                     if (is_obj && next_b == b'}') || (!is_obj && next_b == b']') {
-                        if self.flags.contains(ReadFlags::ALLOW_TRAILING_COMMAS) {
+                        if self.flags.allow_non_standard(ReadFlags::ALLOW_TRAILING_COMMAS) {
                             self.pos += 1;
                             self.stack.pop();
                             let ty = if is_obj { TAG_OBJ } else { TAG_ARR };
@@ -2825,9 +4545,9 @@ impl<'a> Reader<'a> {
         let b = self.src()[self.pos];
         let key_val = if b == b'"' {
             self.read_string(b'"')?
-        } else if b == b'\'' && self.flags.contains(ReadFlags::ALLOW_SINGLE_QUOTED_STR) {
+        } else if b == b'\'' && self.flags.allow_non_standard(ReadFlags::ALLOW_SINGLE_QUOTED_STR) {
             self.read_string(b'\'')?
-        } else if self.flags.contains(ReadFlags::ALLOW_UNQUOTED_KEY) {
+        } else if self.flags.allow_non_standard(ReadFlags::ALLOW_UNQUOTED_KEY) {
             self.read_unquoted_key()?
         } else {
             return Err(self.err(
@@ -2891,18 +4611,20 @@ impl<'a> Reader<'a> {
     fn read_string(&mut self, quote: u8) -> Result<Val, ReadError> {
         self.pos += 1; // skip opening quote
         let start = self.pos;
-        let allow_invalid_utf8 = self.flags.contains(ReadFlags::ALLOW_INVALID_UNICODE);
-        let ext_esc = self.flags.contains(ReadFlags::ALLOW_EXT_ESCAPE);
+        let allow_invalid_utf8 = self.flags.skip_utf8_validation();
+        let ext_esc = self.flags.allow_non_standard(ReadFlags::ALLOW_EXT_ESCAPE);
+        let allow_ctrl = self.flags.allow_non_standard(ReadFlags::ALLOW_UNESCAPED_CTRL);
 
         // Fast SWAR 8-byte scan: check if string has no escapes, no control chars, and no non-ASCII
-        let (mut p, mut has_slash) = swar_scan_str_ascii(self.src(), start, quote);
+        let (mut p, mut has_slash) = scan_str_ascii(self.src(), start, quote);
+        let mut has_ctrl = false;
         while p < self.src().len() {
             let b = self.src()[p];
             if b == quote {
                 let len = p - start;
                 let ofs = self.store_slice(start, p);
                 self.pos = p + 1;
-                let tag = if has_slash {
+                let tag = if has_slash || has_ctrl {
                     make_tag(TAG_STR, len)
                 } else {
                     make_tag(TAG_STR_NOESC, len)
@@ -2918,6 +4640,11 @@ impl<'a> Reader<'a> {
                 continue;
             }
             if b < 0x20 {
+                if allow_ctrl {
+                    has_ctrl = true;
+                    p += 1;
+                    continue;
+                }
                 self.pos = p;
                 return Err(self.err(
                     ReadErrorCode::InvalidString,
@@ -3071,10 +4798,15 @@ impl<'a> Reader<'a> {
                     }
                 }
             } else if b < 0x20 {
-                return Err(self.err(
-                    ReadErrorCode::InvalidString,
-                    "unescaped control character in string",
-                ));
+                if allow_ctrl {
+                    self.push_str_byte(&mut w, b);
+                    self.pos += 1;
+                } else {
+                    return Err(self.err(
+                        ReadErrorCode::InvalidString,
+                        "unescaped control character in string",
+                    ));
+                }
             } else if b >= 0x80 && !allow_invalid_utf8 {
                 match utf8_char_len(&self.src()[self.pos..]) {
                     Some(clen) => {
@@ -3126,7 +4858,7 @@ impl<'a> Reader<'a> {
             } else if b >= 0x80 {
                 match utf8_char_len(&self.src()[self.pos..]) {
                     Some(clen) => {
-                        if let Ok(s) = std::str::from_utf8(&self.src()[self.pos..self.pos + clen]) {
+                        if let Ok(s) = core::str::from_utf8(&self.src()[self.pos..self.pos + clen]) {
                             if let Some(ch) = s.chars().next() {
                                 if ch.is_whitespace() {
                                     break;
@@ -3136,7 +4868,7 @@ impl<'a> Reader<'a> {
                         self.pos += clen;
                     }
                     None => {
-                        if self.flags.contains(ReadFlags::ALLOW_INVALID_UNICODE) {
+                        if self.flags.skip_utf8_validation() {
                             self.pos += 1;
                         } else {
                             return Err(self.err(ReadErrorCode::InvalidString, "invalid UTF-8 in key"));
@@ -3204,8 +4936,8 @@ impl<'a> Reader<'a> {
 
     fn read_number(&mut self) -> Result<Val, ReadError> {
         let num_start = self.pos;
-        let ext_num = self.flags.contains(ReadFlags::ALLOW_EXT_NUMBER);
-        let allow_inf = self.flags.contains(ReadFlags::ALLOW_INF_AND_NAN);
+        let ext_num = self.flags.allow_non_standard(ReadFlags::ALLOW_EXT_NUMBER);
+        let allow_inf = self.flags.allow_non_standard(ReadFlags::ALLOW_INF_AND_NAN);
         let num_as_raw = self.flags.contains(ReadFlags::NUMBER_AS_RAW);
         let bignum_as_raw = self.flags.contains(ReadFlags::BIGNUM_AS_RAW);
 
@@ -3464,7 +5196,7 @@ impl<'a> Reader<'a> {
                             ReadError::new(ReadErrorCode::More, "more data required", 0)
                         });
                     }
-                    if self.flags.contains(ReadFlags::ALLOW_BOM) && self.pos == 0 {
+                    if self.flags.allow_non_standard(ReadFlags::ALLOW_BOM) && self.pos == 0 {
                         if self.src().len() < 3
                             && !self.is_final
                             && self.src() == &b"\xEF\xBB\xBF"[..self.src().len()]
@@ -3558,8 +5290,8 @@ impl<'a> Reader<'a> {
                         }
                     }
                     return Ok(Doc {
-                        vals: std::mem::take(&mut self.vals),
-                        buf: std::mem::take(&mut self.str_buf),
+                        vals: core::mem::take(&mut self.vals),
+                        buf: core::mem::take(&mut self.str_buf),
                         read_size: self.pos,
                     });
                 }
@@ -3617,7 +5349,7 @@ impl<'a> Reader<'a> {
                 self.vals.push(v);
                 Ok(false)
             }
-            b'\'' if self.flags.contains(ReadFlags::ALLOW_SINGLE_QUOTED_STR) => {
+            b'\'' if self.flags.allow_non_standard(ReadFlags::ALLOW_SINGLE_QUOTED_STR) => {
                 let v = self.read_string(b'\'')?;
                 self.vals.push(v);
                 Ok(false)
@@ -3633,7 +5365,7 @@ impl<'a> Reader<'a> {
                 Ok(false)
             }
             b'n' => {
-                if self.flags.contains(ReadFlags::ALLOW_INF_AND_NAN) {
+                if self.flags.allow_non_standard(ReadFlags::ALLOW_INF_AND_NAN) {
                     if self.pos + 1 >= self.src().len() {
                         return Err(self.eof_err("unexpected end in literal"));
                     }
@@ -3655,12 +5387,12 @@ impl<'a> Reader<'a> {
                 self.vals.push(v);
                 Ok(false)
             }
-            b'+' | b'.' if self.flags.contains(ReadFlags::ALLOW_EXT_NUMBER) => {
+            b'+' | b'.' if self.flags.allow_non_standard(ReadFlags::ALLOW_EXT_NUMBER) => {
                 let v = self.read_number()?;
                 self.vals.push(v);
                 Ok(false)
             }
-            b'I' | b'i' | b'N' if self.flags.contains(ReadFlags::ALLOW_INF_AND_NAN) => {
+            b'I' | b'i' | b'N' if self.flags.allow_non_standard(ReadFlags::ALLOW_INF_AND_NAN) => {
                 let v = self.read_inf_or_nan(false)?;
                 self.vals.push(v);
                 Ok(false)
@@ -3689,7 +5421,7 @@ impl<'a> Reader<'a> {
             }
             let next_b = self.src()[self.pos];
             if (is_obj && next_b == b'}') || (!is_obj && next_b == b']') {
-                if self.flags.contains(ReadFlags::ALLOW_TRAILING_COMMAS) {
+                if self.flags.allow_non_standard(ReadFlags::ALLOW_TRAILING_COMMAS) {
                     self.pos += 1;
                     self.stack.pop();
                     let ty = if is_obj { TAG_OBJ } else { TAG_ARR };
@@ -3735,6 +5467,53 @@ pub fn read_json_insitu(data: Vec<u8>, flags: ReadFlags) -> Result<Doc, ReadErro
     reader.parse()
 }
 
+/// Parse a single JSON number starting at index 0 of `input` (no leading whitespace skipped).
+pub fn read_number(input: &[u8], flags: ReadFlags) -> Result<(Val, usize), ReadError> {
+    if input.is_empty() {
+        return Err(ReadError::new(
+            ReadErrorCode::InvalidNumber,
+            "empty number input",
+            0,
+        ));
+    }
+    let ext_num = flags.allow_non_standard(ReadFlags::ALLOW_EXT_NUMBER);
+    let allow_inf = flags.allow_non_standard(ReadFlags::ALLOW_INF_AND_NAN);
+    let b0 = input[0];
+    let valid_start = matches!(b0, b'0'..=b'9' | b'-')
+        || (ext_num && matches!(b0, b'+' | b'.'))
+        || (allow_inf && matches!(b0, b'I' | b'i' | b'N' | b'n'));
+    if !valid_start {
+        return Err(ReadError::new(
+            ReadErrorCode::InvalidNumber,
+            "invalid number start",
+            0,
+        ));
+    }
+    let mut reader = Reader {
+        src: SrcBuf::Slice(input),
+        pos: 0,
+        flags,
+        vals: Vec::new(),
+        str_buf: Vec::new(),
+        stack: Vec::new(),
+        incr_mode: false,
+        is_final: true,
+    };
+    let mut val = reader.read_number()?;
+    if val.get_type() == Type::Raw {
+        val = Val {
+            tag: make_tag(TAG_RAW, reader.pos),
+            uni: 0,
+        };
+    }
+    Ok((val, reader.pos))
+}
+
+/// Parse a single JSON number starting at index 0 of `input` (no leading whitespace skipped).
+pub fn read_number_str(input: &str, flags: ReadFlags) -> Result<(Val, usize), ReadError> {
+    read_number(input.as_bytes(), flags)
+}
+
 /// Returns the maximum memory usage (in bytes) to read a JSON document of `len` bytes.
 pub const fn read_max_memory_usage(len: usize, flags: ReadFlags) -> usize {
     let mul = 12usize + if flags.contains(ReadFlags::INSITU) { 0 } else { 1 };
@@ -3747,96 +5526,7 @@ pub const fn read_max_memory_usage(len: usize, flags: ReadFlags) -> usize {
     }
 }
 
-/// Reusable pool allocator for zero-allocation repeated JSON parsing and serialization
-/// (Rust safe equivalent of `yyjson_alc_pool_init`).
-#[derive(Clone, Debug)]
-pub struct PoolAlc {
-    stack: Vec<CtnFrame>,
-    out_buf: Vec<u8>,
-}
-
-impl PoolAlc {
-    /// Pre-allocate buffers sized for JSON documents up to `max_json_len` bytes.
-    pub fn new(max_json_len: usize) -> Self {
-        Self {
-            stack: Vec::with_capacity(64),
-            out_buf: Vec::with_capacity(max_json_len.max(256)),
-        }
-    }
-
-    /// Pre-allocate a reusable `Doc` sized for documents up to `max_json_len` bytes.
-    pub fn alloc_doc(max_json_len: usize) -> Doc {
-        let est_vals = (max_json_len / 2 + 1).max(16);
-        Doc {
-            vals: Vec::with_capacity(est_vals),
-            buf: Vec::with_capacity(max_json_len),
-            read_size: 0,
-        }
-    }
-
-    /// Parse `input` into an existing `Doc`, reusing its `vals` and `buf` capacity with zero allocations.
-    pub fn read_into(
-        &mut self,
-        input: &[u8],
-        flags: ReadFlags,
-        doc: &mut Doc,
-    ) -> Result<(), ReadError> {
-        doc.vals.clear();
-        doc.buf.clear();
-        self.stack.clear();
-        let mut reader = Reader {
-            src: SrcBuf::Slice(input),
-            pos: 0,
-            flags,
-            vals: std::mem::take(&mut doc.vals),
-            str_buf: std::mem::take(&mut doc.buf),
-            stack: std::mem::take(&mut self.stack),
-            incr_mode: false,
-            is_final: true,
-        };
-        let res = reader.parse();
-        self.stack = reader.stack;
-        match res {
-            Ok(parsed) => {
-                *doc = parsed;
-                Ok(())
-            }
-            Err(e) => {
-                doc.vals = reader.vals;
-                doc.buf = reader.str_buf;
-                Err(e)
-            }
-        }
-    }
-
-    /// Serialize `doc` into the pool's reusable output buffer without heap allocations.
-    pub fn write_opts(&mut self, doc: &Doc, flags: WriteFlags) -> Result<&[u8], WriteError> {
-        let root = doc.root().ok_or_else(|| {
-            WriteError::new(WriteErrorCode::InvalidParameter, "document has no root value")
-        })?;
-        self.out_buf.clear();
-        let indent = IndentStyle::from_flags(flags);
-        write_val_rec(root, flags, indent, 0, &mut self.out_buf)?;
-        if flags.contains(WriteFlags::NEWLINE_AT_END) {
-            self.out_buf.push(b'\n');
-        }
-        Ok(&self.out_buf)
-    }
-
-    /// Serialize `MutDoc` into the pool's reusable output buffer without heap allocations.
-    pub fn write_mut_opts(&mut self, doc: &MutDoc, flags: WriteFlags) -> Result<&[u8], WriteError> {
-        let root = doc.root.ok_or_else(|| {
-            WriteError::new(WriteErrorCode::InvalidParameter, "mutable document has no root value")
-        })?;
-        self.out_buf.clear();
-        let indent = IndentStyle::from_flags(flags);
-        write_mut_val_rec(doc, root, flags, indent, 0, &mut self.out_buf)?;
-        if flags.contains(WriteFlags::NEWLINE_AT_END) {
-            self.out_buf.push(b'\n');
-        }
-        Ok(&self.out_buf)
-    }
-}
+// PoolAlc moved after reader_impl
 
 // ============================================================================
 // Incremental JSON Reader
@@ -3895,9 +5585,9 @@ impl IncrReader {
             src: SrcBuf::Slice(buf),
             pos: self.pos,
             flags: self.flags,
-            vals: std::mem::take(&mut self.vals),
-            str_buf: std::mem::take(&mut self.str_buf),
-            stack: std::mem::take(&mut self.stack),
+            vals: core::mem::take(&mut self.vals),
+            str_buf: core::mem::take(&mut self.str_buf),
+            stack: core::mem::take(&mut self.stack),
             incr_mode: true,
             is_final,
         };
@@ -3913,10 +5603,211 @@ impl IncrReader {
         res
     }
 }
+} // mod reader_impl
+
+#[cfg(feature = "reader")]
+pub use reader_impl::*;
+#[cfg(feature = "reader")]
+use reader_impl::{CtnFrame, Reader, SrcBuf};
+
+/// Reusable pool allocator for zero-allocation repeated JSON parsing and serialization
+/// (Rust safe equivalent of `yyjson_alc_pool_init` / `yyjson_alc_dyn_new`).
+#[cfg(any(feature = "reader", feature = "writer"))]
+#[derive(Clone, Debug)]
+pub struct PoolAlc {
+    #[cfg(feature = "reader")]
+    stack: Vec<CtnFrame>,
+    #[cfg(feature = "writer")]
+    out_buf: Vec<u8>,
+    limit: Option<usize>,
+}
+
+/// Alias matching `yyjson_alc_dyn_new` semantics (unlimited dynamic reusable pool).
+#[cfg(any(feature = "reader", feature = "writer"))]
+pub type DynAlc = PoolAlc;
+
+#[cfg(any(feature = "reader", feature = "writer"))]
+impl PoolAlc {
+    /// Pre-allocate buffers sized for JSON documents up to `max_json_len` bytes (unlimited growth).
+    pub fn new(max_json_len: usize) -> Self {
+        #[cfg(not(feature = "writer"))]
+        let _ = max_json_len;
+        Self {
+            #[cfg(feature = "reader")]
+            stack: Vec::with_capacity(64),
+            #[cfg(feature = "writer")]
+            out_buf: Vec::with_capacity(max_json_len.max(256)),
+            limit: None,
+        }
+    }
+
+    /// Create a dynamic reusable allocator (`yyjson_alc_dyn_new` equivalent).
+    pub fn dyn_new() -> Self {
+        Self::new(256)
+    }
+
+    /// Create a pool allocator with a strict memory budget in bytes (`yyjson_alc_pool_init` equivalent).
+    pub fn with_limit(max_bytes: usize) -> Self {
+        #[cfg(not(feature = "writer"))]
+        let _ = max_bytes;
+        Self {
+            #[cfg(feature = "reader")]
+            stack: Vec::with_capacity(64),
+            #[cfg(feature = "writer")]
+            out_buf: Vec::with_capacity(max_bytes.min(4096)),
+            limit: Some(max_bytes),
+        }
+    }
+
+    /// Returns the configured strict memory limit in bytes, if any.
+    #[inline]
+    pub const fn limit(&self) -> Option<usize> {
+        self.limit
+    }
+
+    /// Returns the payload bytes used by `doc` (`vals` nodes + string/raw buffer).
+    #[inline]
+    pub fn used_bytes(doc: &Doc) -> usize {
+        doc.vals.len() * core::mem::size_of::<Val>() + doc.buf.len()
+    }
+
+    /// Clear internal scratch buffers while preserving capacity.
+    pub fn reset(&mut self) {
+        #[cfg(feature = "reader")]
+        self.stack.clear();
+        #[cfg(feature = "writer")]
+        self.out_buf.clear();
+    }
+
+    /// Release excess capacity in internal scratch buffers.
+    pub fn shrink_to_fit(&mut self) {
+        #[cfg(feature = "reader")]
+        self.stack.shrink_to_fit();
+        #[cfg(feature = "writer")]
+        self.out_buf.shrink_to_fit();
+    }
+
+    /// Pre-allocate a reusable `Doc` sized for documents up to `max_json_len` bytes.
+    pub fn alloc_doc(max_json_len: usize) -> Doc {
+        let est_vals = (max_json_len / 2 + 1).max(16);
+        Doc {
+            vals: Vec::with_capacity(est_vals),
+            buf: Vec::with_capacity(max_json_len),
+            read_size: 0,
+        }
+    }
+
+    /// Parse `input` into an existing `Doc`, reusing its `vals` and `buf` capacity with zero allocations.
+    #[cfg(feature = "reader")]
+    pub fn read_into(
+        &mut self,
+        input: &[u8],
+        flags: ReadFlags,
+        doc: &mut Doc,
+    ) -> Result<(), ReadError> {
+        doc.vals.clear();
+        doc.buf.clear();
+        self.stack.clear();
+        let mut reader = Reader {
+            src: SrcBuf::Slice(input),
+            pos: 0,
+            flags,
+            vals: core::mem::take(&mut doc.vals),
+            str_buf: core::mem::take(&mut doc.buf),
+            stack: core::mem::take(&mut self.stack),
+            incr_mode: false,
+            is_final: true,
+        };
+        let res = reader.parse();
+        self.stack = reader.stack;
+        match res {
+            Ok(parsed) => {
+                if let Some(limit) = self.limit {
+                    let vals_bytes = parsed
+                        .vals
+                        .len()
+                        .checked_mul(core::mem::size_of::<Val>());
+                    let total = vals_bytes.and_then(|v| v.checked_add(parsed.buf.len()));
+                    if limit == 0 || total.map_or(true, |t| t > limit) {
+                        doc.vals = parsed.vals;
+                        doc.buf = parsed.buf;
+                        doc.vals.clear();
+                        doc.buf.clear();
+                        doc.read_size = 0;
+                        return Err(ReadError::new(
+                            ReadErrorCode::MemoryAllocation,
+                            "memory budget exceeded",
+                            0,
+                        ));
+                    }
+                }
+                *doc = parsed;
+                Ok(())
+            }
+            Err(e) => {
+                doc.vals = reader.vals;
+                doc.buf = reader.str_buf;
+                Err(e)
+            }
+        }
+    }
+
+    /// Serialize `doc` into the pool's reusable output buffer without heap allocations.
+    #[cfg(feature = "writer")]
+    pub fn write_opts(&mut self, doc: &Doc, flags: WriteFlags) -> Result<&[u8], WriteError> {
+        let root = doc.root().ok_or_else(|| {
+            WriteError::new(WriteErrorCode::InvalidParameter, "document has no root value")
+        })?;
+        self.out_buf.clear();
+        let indent = IndentStyle::from_flags(flags);
+        write_val_rec(root, flags, indent, 0, &mut self.out_buf)?;
+        if flags.contains(WriteFlags::NEWLINE_AT_END) {
+            self.out_buf.push(b'\n');
+        }
+        if let Some(limit) = self.limit {
+            if self.out_buf.len() > limit {
+                self.out_buf.clear();
+                return Err(WriteError::new(
+                    WriteErrorCode::MemoryAllocation,
+                    "memory budget exceeded",
+                ));
+            }
+        }
+        Ok(&self.out_buf)
+    }
+
+    /// Serialize `MutDoc` into the pool's reusable output buffer without heap allocations.
+    #[cfg(feature = "writer")]
+    pub fn write_mut_opts(&mut self, doc: &MutDoc, flags: WriteFlags) -> Result<&[u8], WriteError> {
+        let root = doc.root.ok_or_else(|| {
+            WriteError::new(WriteErrorCode::InvalidParameter, "mutable document has no root value")
+        })?;
+        self.out_buf.clear();
+        let indent = IndentStyle::from_flags(flags);
+        write_mut_val_rec(doc, root, flags, indent, 0, &mut self.out_buf)?;
+        if flags.contains(WriteFlags::NEWLINE_AT_END) {
+            self.out_buf.push(b'\n');
+        }
+        if let Some(limit) = self.limit {
+            if self.out_buf.len() > limit {
+                self.out_buf.clear();
+                return Err(WriteError::new(
+                    WriteErrorCode::MemoryAllocation,
+                    "memory budget exceeded",
+                ));
+            }
+        }
+        Ok(&self.out_buf)
+    }
+}
 
 // ============================================================================
 // JSON Writer (Immutable & Mutable)
 // ============================================================================
+
+#[cfg(feature = "writer")]
+mod writer_impl {
+use super::*;
 
 const MAX_WRITE_DEPTH: usize = 1024;
 
@@ -3932,16 +5823,122 @@ const DIGIT_PAIRS: &[u8; 200] = b"\
 80818283848586878889\
 90919293949596979899";
 
+pub(super) trait WriteOut {
+    fn push_byte(&mut self, b: u8) -> Result<(), WriteError>;
+    fn push_slice(&mut self, s: &[u8]) -> Result<(), WriteError>;
+    fn push_repeat(&mut self, b: u8, count: usize) -> Result<(), WriteError>;
+}
+
+impl WriteOut for Vec<u8> {
+    #[inline(always)]
+    fn push_byte(&mut self, b: u8) -> Result<(), WriteError> {
+        self.push(b);
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn push_slice(&mut self, s: &[u8]) -> Result<(), WriteError> {
+        self.extend_from_slice(s);
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn push_repeat(&mut self, b: u8, count: usize) -> Result<(), WriteError> {
+        self.resize(self.len() + count, b);
+        Ok(())
+    }
+}
+
+pub(super) struct SliceOut<'a> {
+    pub(super) buf: &'a mut [u8],
+    pub(super) pos: usize,
+}
+
+impl<'a> WriteOut for SliceOut<'a> {
+    #[inline(always)]
+    fn push_byte(&mut self, b: u8) -> Result<(), WriteError> {
+        if self.pos >= self.buf.len() {
+            return Err(WriteError::new(
+                WriteErrorCode::MemoryAllocation,
+                "output buffer too small",
+            ));
+        }
+        self.buf[self.pos] = b;
+        self.pos += 1;
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn push_slice(&mut self, s: &[u8]) -> Result<(), WriteError> {
+        let Some(end) = self.pos.checked_add(s.len()) else {
+            return Err(WriteError::new(
+                WriteErrorCode::MemoryAllocation,
+                "output buffer too small",
+            ));
+        };
+        if end > self.buf.len() {
+            return Err(WriteError::new(
+                WriteErrorCode::MemoryAllocation,
+                "output buffer too small",
+            ));
+        }
+        self.buf[self.pos..end].copy_from_slice(s);
+        self.pos = end;
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn push_repeat(&mut self, b: u8, count: usize) -> Result<(), WriteError> {
+        let Some(end) = self.pos.checked_add(count) else {
+            return Err(WriteError::new(
+                WriteErrorCode::MemoryAllocation,
+                "output buffer too small",
+            ));
+        };
+        if end > self.buf.len() {
+            return Err(WriteError::new(
+                WriteErrorCode::MemoryAllocation,
+                "output buffer too small",
+            ));
+        }
+        self.buf[self.pos..end].fill(b);
+        self.pos = end;
+        Ok(())
+    }
+}
+
+struct StackFmtBuf {
+    data: [u8; 64],
+    len: usize,
+}
+
+impl StackFmtBuf {
+    #[inline]
+    fn new() -> Self {
+        Self { data: [0u8; 64], len: 0 }
+    }
+}
+
+impl fmt::Write for StackFmtBuf {
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        let bytes = s.as_bytes();
+        if self.len + bytes.len() > self.data.len() {
+            return Err(fmt::Error);
+        }
+        self.data[self.len..self.len + bytes.len()].copy_from_slice(bytes);
+        self.len += bytes.len();
+        Ok(())
+    }
+}
+
 #[inline]
-fn write_u64(mut val: u64, out: &mut Vec<u8>) {
+fn write_u64<O: WriteOut>(mut val: u64, out: &mut O) -> Result<(), WriteError> {
     if val < 10 {
-        out.push(b'0' + val as u8);
-        return;
+        return out.push_byte(b'0' + val as u8);
     }
     if val < 100 {
         let r = (val as usize) * 2;
-        out.extend_from_slice(&DIGIT_PAIRS[r..r + 2]);
-        return;
+        return out.push_slice(&DIGIT_PAIRS[r..r + 2]);
     }
     let mut tmp = [0u8; 20];
     let mut pos = 20;
@@ -3982,16 +5979,16 @@ fn write_u64(mut val: u64, out: &mut Vec<u8>) {
         pos -= 1;
         tmp[pos] = b'0' + rem as u8;
     }
-    out.extend_from_slice(&tmp[pos..]);
+    out.push_slice(&tmp[pos..])
 }
 
 #[inline]
-fn write_i64(val: i64, out: &mut Vec<u8>) {
+fn write_i64<O: WriteOut>(val: i64, out: &mut O) -> Result<(), WriteError> {
     if val >= 0 {
-        write_u64(val as u64, out);
+        write_u64(val as u64, out)
     } else {
-        out.push(b'-');
-        write_u64(val.wrapping_neg() as u64, out);
+        out.push_byte(b'-')?;
+        write_u64(val.wrapping_neg() as u64, out)
     }
 }
 
@@ -4666,19 +6663,19 @@ const POW10_SIG_TABLE: [(u64, u64); 668] = [
     (0xFCF62C1DEE382C42, 0x46729E03DD9ED7B5),
     (0x9E19DB92B4E31BA9, 0x6C07A2C26A8346D1),
 ];
-fn write_f64(val: f64, flags: WriteFlags, out: &mut Vec<u8>) -> Result<(), WriteError> {
+pub(super) fn write_f64<O: WriteOut>(val: f64, flags: WriteFlags, out: &mut O) -> Result<(), WriteError> {
     if !val.is_finite() {
         if flags.contains(WriteFlags::INF_AND_NAN_AS_NULL) {
-            out.extend_from_slice(b"null");
+            out.push_slice(b"null")?;
             return Ok(());
         }
         if flags.contains(WriteFlags::ALLOW_INF_AND_NAN) {
             if val.is_nan() {
-                out.extend_from_slice(b"NaN");
+                out.push_slice(b"NaN")?;
             } else if val.is_sign_negative() {
-                out.extend_from_slice(b"-Infinity");
+                out.push_slice(b"-Infinity")?;
             } else {
-                out.extend_from_slice(b"Infinity");
+                out.push_slice(b"Infinity")?;
             }
             return Ok(());
         }
@@ -4690,16 +6687,17 @@ fn write_f64(val: f64, flags: WriteFlags, out: &mut Vec<u8>) -> Result<(), Write
 
     let fixed_prec = flags.fp_fixed_prec();
     if fixed_prec > 0 {
-        let start = out.len();
-        let _ = write!(out, "{:.*}", fixed_prec as usize, val);
-        if out[start..].contains(&b'.') {
-            while out.len() > start && *out.last().unwrap() == b'0' {
-                out.pop();
+        let mut tmp = StackFmtBuf::new();
+        let _ = fmt::Write::write_fmt(&mut tmp, format_args!("{:.*}", fixed_prec as usize, val));
+        if tmp.data[..tmp.len].contains(&b'.') {
+            while tmp.len > 0 && tmp.data[tmp.len - 1] == b'0' {
+                tmp.len -= 1;
             }
-            if out.len() > start && *out.last().unwrap() == b'.' {
-                out.pop();
+            if tmp.len > 0 && tmp.data[tmp.len - 1] == b'.' {
+                tmp.len -= 1;
             }
         }
+        out.push_slice(&tmp.data[..tmp.len])?;
         return Ok(());
     }
 
@@ -4707,16 +6705,16 @@ fn write_f64(val: f64, flags: WriteFlags, out: &mut Vec<u8>) -> Result<(), Write
         let f = val as f32;
         if !f.is_finite() {
             if flags.contains(WriteFlags::INF_AND_NAN_AS_NULL) {
-                out.extend_from_slice(b"null");
+                out.push_slice(b"null")?;
                 return Ok(());
             }
             if flags.contains(WriteFlags::ALLOW_INF_AND_NAN) {
                 if f.is_nan() {
-                    out.extend_from_slice(b"NaN");
+                    out.push_slice(b"NaN")?;
                 } else if f.is_sign_negative() {
-                    out.extend_from_slice(b"-Infinity");
+                    out.push_slice(b"-Infinity")?;
                 } else {
-                    out.extend_from_slice(b"Infinity");
+                    out.push_slice(b"Infinity")?;
                 }
                 return Ok(());
             }
@@ -4725,17 +6723,17 @@ fn write_f64(val: f64, flags: WriteFlags, out: &mut Vec<u8>) -> Result<(), Write
                 "float overflow to Infinity",
             ));
         }
-        let start = out.len();
-        let _ = write!(out, "{}", f);
-        if !out[start..].iter().any(|&b| b == b'.' || b == b'e' || b == b'E') {
-            out.extend_from_slice(b".0");
+        let mut tmp = StackFmtBuf::new();
+        let _ = fmt::Write::write_fmt(&mut tmp, format_args!("{}", f));
+        out.push_slice(&tmp.data[..tmp.len])?;
+        if !tmp.data[..tmp.len].iter().any(|&b| b == b'.' || b == b'e' || b == b'E') {
+            out.push_slice(b".0")?;
         }
         return Ok(());
     }
 
     // Shortest round-trip finite f64 via Schubfach algorithm (zero std::fmt, stack-only)
-    write_f64_schubfach(val, out);
-    Ok(())
+    write_f64_schubfach(val, out)
 }
 
 #[inline(always)]
@@ -4826,7 +6824,7 @@ fn f64_bin_to_dec(sig_raw: u64, exp_raw: u32, sig_bin: u64, exp_bin: i32) -> (u6
 }
 
 #[inline]
-fn write_f64_schubfach(val: f64, out: &mut Vec<u8>) {
+fn write_f64_schubfach<O: WriteOut>(val: f64, out: &mut O) -> Result<(), WriteError> {
     const F64_SIG_BITS: i32 = 52;
     const F64_EXP_BIAS: i32 = 1023;
     const F64_SIG_MASK: u64 = (1u64 << 52) - 1;
@@ -4837,11 +6835,10 @@ fn write_f64_schubfach(val: f64, out: &mut Vec<u8>) {
     let exp_raw = ((raw >> 52) & 0x7FF) as u32;
 
     if sign {
-        out.push(b'-');
+        out.push_byte(b'-')?;
     }
     if (raw << 1) == 0 {
-        out.extend_from_slice(b"0.0");
-        return;
+        return out.push_slice(b"0.0");
     }
 
     let (sig_dec, exp_dec) = if exp_raw != 0 {
@@ -4850,9 +6847,8 @@ fn write_f64_schubfach(val: f64, out: &mut Vec<u8>) {
         if (-F64_SIG_BITS..=0).contains(&exp_bin)
             && sig_bin.trailing_zeros() >= (-exp_bin) as u32
         {
-            write_u64(sig_bin >> (-exp_bin), out);
-            out.extend_from_slice(b".0");
-            return;
+            write_u64(sig_bin >> (-exp_bin), out)?;
+            return out.push_slice(b".0");
         }
         f64_bin_to_dec(sig_raw, exp_raw, sig_bin, exp_bin)
     } else {
@@ -4893,36 +6889,35 @@ fn write_f64_schubfach(val: f64, out: &mut Vec<u8>) {
 
     if (-5..=21).contains(&dot_ofs) {
         if dot_ofs <= 0 {
-            out.extend_from_slice(b"0.");
+            out.push_slice(b"0.")?;
             let zeros = (-dot_ofs) as usize;
-            let old = out.len();
-            out.resize(old + zeros, b'0');
-            out.extend_from_slice(&sig_slice[..trim_len]);
+            out.push_repeat(b'0', zeros)?;
+            out.push_slice(&sig_slice[..trim_len])?;
         } else if (dot_ofs as usize) >= trim_len {
-            out.extend_from_slice(&sig_slice[..trim_len]);
+            out.push_slice(&sig_slice[..trim_len])?;
             let zeros = (dot_ofs as usize) - trim_len;
-            let old = out.len();
-            out.resize(old + zeros, b'0');
-            out.extend_from_slice(b".0");
+            out.push_repeat(b'0', zeros)?;
+            out.push_slice(b".0")?;
         } else {
             let d = dot_ofs as usize;
-            out.extend_from_slice(&sig_slice[..d]);
-            out.push(b'.');
-            out.extend_from_slice(&sig_slice[d..trim_len]);
+            out.push_slice(&sig_slice[..d])?;
+            out.push_byte(b'.')?;
+            out.push_slice(&sig_slice[d..trim_len])?;
         }
     } else {
-        out.push(sig_slice[0]);
+        out.push_byte(sig_slice[0])?;
         if trim_len > 1 {
-            out.push(b'.');
-            out.extend_from_slice(&sig_slice[1..trim_len]);
+            out.push_byte(b'.')?;
+            out.push_slice(&sig_slice[1..trim_len])?;
         }
-        out.push(b'e');
+        out.push_byte(b'e')?;
         let exp_sci = dot_ofs - 1;
         if exp_sci < 0 {
-            out.push(b'-');
+            out.push_byte(b'-')?;
         }
-        write_u64(exp_sci.unsigned_abs() as u64, out);
+        write_u64(exp_sci.unsigned_abs() as u64, out)?;
     }
+    Ok(())
 }
 
 #[inline]
@@ -4937,35 +6932,38 @@ fn hex_char(n: u8, lower: bool) -> u8 {
 }
 
 #[inline]
-fn write_u16_hex(v: u16, lower: bool, out: &mut Vec<u8>) {
-    out.push(hex_char(((v >> 12) & 0xF) as u8, lower));
-    out.push(hex_char(((v >> 8) & 0xF) as u8, lower));
-    out.push(hex_char(((v >> 4) & 0xF) as u8, lower));
-    out.push(hex_char((v & 0xF) as u8, lower));
+fn write_u16_hex<O: WriteOut>(v: u16, lower: bool, out: &mut O) -> Result<(), WriteError> {
+    let buf = [
+        hex_char(((v >> 12) & 0xF) as u8, lower),
+        hex_char(((v >> 8) & 0xF) as u8, lower),
+        hex_char(((v >> 4) & 0xF) as u8, lower),
+        hex_char((v & 0xF) as u8, lower),
+    ];
+    out.push_slice(&buf)
 }
 
-fn write_string(
+fn write_string<O: WriteOut>(
     bytes: &[u8],
     is_noesc: bool,
     flags: WriteFlags,
-    out: &mut Vec<u8>,
+    out: &mut O,
 ) -> Result<(), WriteError> {
     let esc_uni = flags.contains(WriteFlags::ESCAPE_UNICODE);
     let esc_slash = flags.contains(WriteFlags::ESCAPE_SLASHES);
-    let allow_invalid = flags.contains(WriteFlags::ALLOW_INVALID_UNICODE);
+    let allow_invalid = flags.skip_utf8_validation();
     let lower_hex = flags.contains(WriteFlags::LOWERCASE_HEX);
 
-    out.push(b'"');
+    out.push_byte(b'"')?;
     if is_noesc && !esc_uni {
-        out.extend_from_slice(bytes);
-        out.push(b'"');
+        out.push_slice(bytes)?;
+        out.push_byte(b'"')?;
         return Ok(());
     }
 
     let mut i = 0usize;
     let mut plain_start = 0usize;
     while i < bytes.len() {
-        let (next_i, has_slash) = swar_scan_str_ascii(bytes, i, b'"');
+        let (next_i, has_slash) = scan_str_ascii(bytes, i, b'"');
         if !esc_slash || !has_slash {
             i = next_i;
             if i >= bytes.len() {
@@ -4975,21 +6973,21 @@ fn write_string(
         let b = bytes[i];
         if b < 0x20 || b == b'"' || b == b'\\' || (b == b'/' && esc_slash) {
             if i > plain_start {
-                out.extend_from_slice(&bytes[plain_start..i]);
+                out.push_slice(&bytes[plain_start..i])?;
             }
             match b {
-                b'"' => out.extend_from_slice(b"\\\""),
-                b'\\' => out.extend_from_slice(b"\\\\"),
-                b'/' => out.extend_from_slice(b"\\/"),
-                0x08 => out.extend_from_slice(b"\\b"),
-                0x0C => out.extend_from_slice(b"\\f"),
-                b'\n' => out.extend_from_slice(b"\\n"),
-                b'\r' => out.extend_from_slice(b"\\r"),
-                b'\t' => out.extend_from_slice(b"\\t"),
+                b'"' => out.push_slice(b"\\\"")?,
+                b'\\' => out.push_slice(b"\\\\")?,
+                b'/' => out.push_slice(b"\\/")?,
+                0x08 => out.push_slice(b"\\b")?,
+                0x0C => out.push_slice(b"\\f")?,
+                b'\n' => out.push_slice(b"\\n")?,
+                b'\r' => out.push_slice(b"\\r")?,
+                b'\t' => out.push_slice(b"\\t")?,
                 c => {
-                    out.extend_from_slice(b"\\u00");
-                    out.push(hex_char(c >> 4, lower_hex));
-                    out.push(hex_char(c & 0xF, lower_hex));
+                    out.push_slice(b"\\u00")?;
+                    out.push_byte(hex_char(c >> 4, lower_hex))?;
+                    out.push_byte(hex_char(c & 0xF, lower_hex))?;
                 }
             }
             i += 1;
@@ -4998,24 +6996,24 @@ fn write_string(
             if let Some(clen) = utf8_char_len(&bytes[i..]) {
                 if esc_uni {
                     if i > plain_start {
-                        out.extend_from_slice(&bytes[plain_start..i]);
+                        out.push_slice(&bytes[plain_start..i])?;
                     }
-                    let cp = std::str::from_utf8(&bytes[i..i + clen])
+                    let cp = core::str::from_utf8(&bytes[i..i + clen])
                         .ok()
                         .and_then(|s| s.chars().next())
                         .map(|c| c as u32)
                         .unwrap_or(0xFFFD);
                     if cp <= 0xFFFF {
-                        out.extend_from_slice(b"\\u");
-                        write_u16_hex(cp as u16, lower_hex, out);
+                        out.push_slice(b"\\u")?;
+                        write_u16_hex(cp as u16, lower_hex, out)?;
                     } else {
                         let u = cp - 0x10000;
                         let hi = 0xD800 + ((u >> 10) as u16);
                         let lo = 0xDC00 + ((u & 0x3FF) as u16);
-                        out.extend_from_slice(b"\\u");
-                        write_u16_hex(hi, lower_hex, out);
-                        out.extend_from_slice(b"\\u");
-                        write_u16_hex(lo, lower_hex, out);
+                        out.push_slice(b"\\u")?;
+                        write_u16_hex(hi, lower_hex, out)?;
+                        out.push_slice(b"\\u")?;
+                        write_u16_hex(lo, lower_hex, out)?;
                     }
                     i += clen;
                     plain_start = i;
@@ -5031,10 +7029,10 @@ fn write_string(
                 }
                 if esc_uni {
                     if i > plain_start {
-                        out.extend_from_slice(&bytes[plain_start..i]);
+                        out.push_slice(&bytes[plain_start..i])?;
                     }
-                    out.extend_from_slice(b"\\u");
-                    write_u16_hex(0xFFFD, lower_hex, out);
+                    out.push_slice(b"\\u")?;
+                    write_u16_hex(0xFFFD, lower_hex, out)?;
                     i += 1;
                     plain_start = i;
                 } else {
@@ -5046,21 +7044,21 @@ fn write_string(
         }
     }
     if i > plain_start {
-        out.extend_from_slice(&bytes[plain_start..i]);
+        out.push_slice(&bytes[plain_start..i])?;
     }
-    out.push(b'"');
+    out.push_byte(b'"')?;
     Ok(())
 }
 
 #[derive(Copy, Clone)]
-struct IndentStyle {
+pub(super) struct IndentStyle {
     pretty: bool,
     unit: &'static [u8],
 }
 
 impl IndentStyle {
     #[inline]
-    fn from_flags(flags: WriteFlags) -> Self {
+    pub(super) fn from_flags(flags: WriteFlags) -> Self {
         if flags.contains(WriteFlags::PRETTY_TABS) {
             Self { pretty: true, unit: b"\t" }
         } else if flags.contains(WriteFlags::PRETTY_TWO_SPACES) {
@@ -5073,11 +7071,12 @@ impl IndentStyle {
     }
 
     #[inline]
-    fn write_indent(self, depth: usize, out: &mut Vec<u8>) {
-        out.push(b'\n');
+    fn write_indent<O: WriteOut>(self, depth: usize, out: &mut O) -> Result<(), WriteError> {
+        out.push_byte(b'\n')?;
         for _ in 0..depth {
-            out.extend_from_slice(self.unit);
+            out.push_slice(self.unit)?;
         }
+        Ok(())
     }
 }
 
@@ -5090,7 +7089,58 @@ fn estimate_writer_capacity(num_vals: usize, buf_len: usize, pretty: bool) -> us
         .max(256)
 }
 
-fn write_val_to_vec(root: &ValRef<'_>, flags: WriteFlags) -> Result<Vec<u8>, WriteError> {
+#[inline(always)]
+fn effective_fp_flags(node_tag: u64, global_flags: WriteFlags) -> WriteFlags {
+    let val_fmt = (node_tag >> 32) as u32;
+    let val_prec = (val_fmt >> 28) & 0x0F;
+    let all_prec = global_flags.fp_fixed_prec();
+    let prec = if val_prec != 0 { val_prec } else { all_prec };
+    let merged_low = (global_flags.0 & 0x0FFF_FFFF) | (val_fmt & WriteFlags::FP_TO_FLOAT.0);
+    WriteFlags(merged_low | (prec << 28))
+}
+
+fn write_number_to_out<O: WriteOut>(val: &Val, out: &mut O) -> Result<(), WriteError> {
+    if val.get_type() != Type::Num {
+        return Err(WriteError::new(
+            WriteErrorCode::InvalidValueType,
+            "invalid value type: expected number",
+        ));
+    }
+    if val.is_uint() {
+        write_u64(val.uni, out)?;
+    } else if val.is_sint() {
+        write_i64(val.uni as i64, out)?;
+    } else {
+        let flags = effective_fp_flags(val.tag, WriteFlags::ALLOW_INF_AND_NAN);
+        write_f64(f64::from_bits(val.uni), flags, out)?;
+    }
+    Ok(())
+}
+
+pub fn write_number_to(val: &Val, out: &mut Vec<u8>) -> Result<(), WriteError> {
+    write_number_to_out(val, out)
+}
+
+pub fn write_number_buf(val: &Val, buf: &mut [u8]) -> Result<usize, WriteError> {
+    let mut out = SliceOut { buf, pos: 0 };
+    write_number_to_out(val, &mut out)?;
+    Ok(out.pos)
+}
+
+pub fn write_number_bytes(val: &Val) -> Result<Vec<u8>, WriteError> {
+    let mut out = Vec::with_capacity(32);
+    write_number_to(val, &mut out)?;
+    Ok(out)
+}
+
+pub fn write_number(val: &Val) -> Result<String, WriteError> {
+    let bytes = write_number_bytes(val)?;
+    String::from_utf8(bytes).map_err(|_| {
+        WriteError::new(WriteErrorCode::InvalidString, "invalid UTF-8 in output")
+    })
+}
+
+pub(super) fn write_val_to_vec(root: &ValRef<'_>, flags: WriteFlags) -> Result<Vec<u8>, WriteError> {
     let indent = IndentStyle::from_flags(flags);
     let cap = estimate_writer_capacity(root.doc.vals.len(), root.doc.buf.len(), indent.pretty);
     let mut out = Vec::with_capacity(cap);
@@ -5102,10 +7152,10 @@ fn write_val_to_vec(root: &ValRef<'_>, flags: WriteFlags) -> Result<Vec<u8>, Wri
 }
 
 #[inline(always)]
-fn write_primitive_val(
+fn write_primitive_val<O: WriteOut>(
     val: ValRef<'_>,
     flags: WriteFlags,
-    out: &mut Vec<u8>,
+    out: &mut O,
 ) -> Result<bool, WriteError> {
     match val.get_type() {
         Type::None => Err(WriteError::new(
@@ -5113,29 +7163,29 @@ fn write_primitive_val(
             "invalid value type: none",
         )),
         Type::Null => {
-            out.extend_from_slice(b"null");
+            out.push_slice(b"null")?;
             Ok(true)
         }
         Type::Bool => {
             if val.is_true() {
-                out.extend_from_slice(b"true");
+                out.push_slice(b"true")?;
             } else {
-                out.extend_from_slice(b"false");
+                out.push_slice(b"false")?;
             }
             Ok(true)
         }
         Type::Raw => {
-            out.extend_from_slice(val.str_slice());
+            out.push_slice(val.str_slice())?;
             Ok(true)
         }
         Type::Num => {
             let v = val.val();
             if v.is_uint() {
-                write_u64(v.uni, out);
+                write_u64(v.uni, out)?;
             } else if v.is_sint() {
-                write_i64(v.uni as i64, out);
+                write_i64(v.uni as i64, out)?;
             } else {
-                write_f64(f64::from_bits(v.uni), flags, out)?;
+                write_f64(f64::from_bits(v.uni), effective_fp_flags(v.tag, flags), out)?;
             }
             Ok(true)
         }
@@ -5148,12 +7198,12 @@ fn write_primitive_val(
     }
 }
 
-fn write_val_rec(
+pub(super) fn write_val_rec<O: WriteOut>(
     val: ValRef<'_>,
     flags: WriteFlags,
     indent: IndentStyle,
     depth: usize,
-    out: &mut Vec<u8>,
+    out: &mut O,
 ) -> Result<(), WriteError> {
     if depth > MAX_WRITE_DEPTH {
         return Err(WriteError::new(WriteErrorCode::Depth, "write depth limit exceeded"));
@@ -5163,61 +7213,61 @@ fn write_val_rec(
     }
     match val.get_type() {
         Type::Arr => {
-            out.push(b'[');
+            out.push_byte(b'[')?;
             let len = val.len();
             if len > 0 {
                 let trailing = flags.contains(WriteFlags::TRAILING_COMMAS);
                 for (i, child) in val.iter_arr().enumerate() {
                     if indent.pretty {
-                        indent.write_indent(depth + 1, out);
+                        indent.write_indent(depth + 1, out)?;
                     }
                     if !write_primitive_val(child, flags, out)? {
                         write_val_rec(child, flags, indent, depth + 1, out)?;
                     }
                     if i + 1 < len || trailing {
-                        out.push(b',');
+                        out.push_byte(b',')?;
                     }
                 }
                 if indent.pretty {
-                    indent.write_indent(depth, out);
+                    indent.write_indent(depth, out)?;
                 }
             }
-            out.push(b']');
+            out.push_byte(b']')?;
         }
         Type::Obj => {
-            out.push(b'{');
+            out.push_byte(b'{')?;
             let len = val.len();
             if len > 0 {
                 let trailing = flags.contains(WriteFlags::TRAILING_COMMAS);
                 for (i, (k, v)) in val.iter_obj().enumerate() {
                     if indent.pretty {
-                        indent.write_indent(depth + 1, out);
+                        indent.write_indent(depth + 1, out)?;
                     }
                     let is_noesc = (k.val().tag as u8) == TAG_STR_NOESC as u8;
                     write_string(k.str_slice(), is_noesc, flags, out)?;
-                    out.push(b':');
+                    out.push_byte(b':')?;
                     if indent.pretty {
-                        out.push(b' ');
+                        out.push_byte(b' ')?;
                     }
                     if !write_primitive_val(v, flags, out)? {
                         write_val_rec(v, flags, indent, depth + 1, out)?;
                     }
                     if i + 1 < len || trailing {
-                        out.push(b',');
+                        out.push_byte(b',')?;
                     }
                 }
                 if indent.pretty {
-                    indent.write_indent(depth, out);
+                    indent.write_indent(depth, out)?;
                 }
             }
-            out.push(b'}');
+            out.push_byte(b'}')?;
         }
         _ => {}
     }
     Ok(())
 }
 
-fn write_mut_val_to_vec(
+pub(super) fn write_mut_val_to_vec(
     doc: &MutDoc,
     root: MutValId,
     flags: WriteFlags,
@@ -5232,13 +7282,13 @@ fn write_mut_val_to_vec(
     Ok(out)
 }
 
-fn write_mut_val_rec(
+pub(super) fn write_mut_val_rec<O: WriteOut>(
     doc: &MutDoc,
     id: MutValId,
     flags: WriteFlags,
     indent: IndentStyle,
     depth: usize,
-    out: &mut Vec<u8>,
+    out: &mut O,
 ) -> Result<(), WriteError> {
     if depth > MAX_WRITE_DEPTH {
         return Err(WriteError::new(WriteErrorCode::Depth, "write depth limit exceeded"));
@@ -5251,26 +7301,26 @@ fn write_mut_val_rec(
                 "invalid value type: none",
             ));
         }
-        Type::Null => out.extend_from_slice(b"null"),
+        Type::Null => out.push_slice(b"null")?,
         Type::Bool => {
             if (node.tag as u8) == TAG_TRUE as u8 {
-                out.extend_from_slice(b"true");
+                out.push_slice(b"true")?;
             } else {
-                out.extend_from_slice(b"false");
+                out.push_slice(b"false")?;
             }
         }
         Type::Raw => {
             let ofs = node.uni as usize;
             let len = tag_len(node.tag);
-            out.extend_from_slice(&doc.buf[ofs..ofs + len]);
+            out.push_slice(&doc.buf[ofs..ofs + len])?;
         }
         Type::Num => {
             if (node.tag as u8) == TAG_UINT as u8 {
-                write_u64(node.uni, out);
+                write_u64(node.uni, out)?;
             } else if (node.tag as u8) == TAG_SINT as u8 {
-                write_i64(node.uni as i64, out);
+                write_i64(node.uni as i64, out)?;
             } else {
-                write_f64(f64::from_bits(node.uni), flags, out)?;
+                write_f64(f64::from_bits(node.uni), effective_fp_flags(node.tag, flags), out)?;
             }
         }
         Type::Str => {
@@ -5280,7 +7330,7 @@ fn write_mut_val_rec(
             write_string(&doc.buf[ofs..ofs + len], is_noesc, flags, out)?;
         }
         Type::Arr => {
-            out.push(b'[');
+            out.push_byte(b'[')?;
             let len = tag_len(node.tag);
             if len > 0 {
                 let trailing = flags.contains(WriteFlags::TRAILING_COMMAS);
@@ -5288,23 +7338,23 @@ fn write_mut_val_rec(
                 let mut i = 0;
                 while let Some(cid) = cur {
                     if indent.pretty {
-                        indent.write_indent(depth + 1, out);
+                        indent.write_indent(depth + 1, out)?;
                     }
                     write_mut_val_rec(doc, cid, flags, indent, depth + 1, out)?;
                     if i + 1 < len || trailing {
-                        out.push(b',');
+                        out.push_byte(b',')?;
                     }
                     i += 1;
                     cur = doc.arr_next(id, cid);
                 }
                 if indent.pretty {
-                    indent.write_indent(depth, out);
+                    indent.write_indent(depth, out)?;
                 }
             }
-            out.push(b']');
+            out.push_byte(b']')?;
         }
         Type::Obj => {
-            out.push(b'{');
+            out.push_byte(b'{')?;
             let len = tag_len(node.tag);
             if len > 0 {
                 let trailing = flags.contains(WriteFlags::TRAILING_COMMAS);
@@ -5312,44 +7362,60 @@ fn write_mut_val_rec(
                 let mut i = 0;
                 while let Some(kid) = cur {
                     if indent.pretty {
-                        indent.write_indent(depth + 1, out);
+                        indent.write_indent(depth + 1, out)?;
                     }
                     let knode = &doc.nodes[kid.0 as usize];
                     let kofs = knode.uni as usize;
                     let klen = tag_len(knode.tag);
                     let kis_noesc = (knode.tag as u8) == TAG_STR_NOESC as u8;
                     write_string(&doc.buf[kofs..kofs + klen], kis_noesc, flags, out)?;
-                    out.push(b':');
+                    out.push_byte(b':')?;
                     if indent.pretty {
-                        out.push(b' ');
+                        out.push_byte(b' ')?;
                     }
                     let vid = MutValId(knode.next);
                     write_mut_val_rec(doc, vid, flags, indent, depth + 1, out)?;
                     if i + 1 < len || trailing {
-                        out.push(b',');
+                        out.push_byte(b',')?;
                     }
                     i += 1;
                     cur = doc.obj_next_key(id, kid);
                 }
                 if indent.pretty {
-                    indent.write_indent(depth, out);
+                    indent.write_indent(depth, out)?;
                 }
             }
-            out.push(b'}');
+            out.push_byte(b'}')?;
         }
     }
     Ok(())
 }
+} // mod writer_impl
+
+#[cfg(feature = "writer")]
+pub use writer_impl::*;
+#[cfg(feature = "writer")]
+use writer_impl::{
+    IndentStyle, SliceOut, WriteOut, write_mut_val_rec, write_mut_val_to_vec, write_val_rec,
+    write_val_to_vec,
+};
 
 // ============================================================================
 // JSON Pointer (RFC 6901)
 // ============================================================================
 
+#[cfg(feature = "utils")]
+mod utils_impl {
+use super::*;
+
 fn parse_ptr_tokens(pointer: &str) -> Result<Vec<Vec<u8>>, PtrError> {
-    if pointer.is_empty() {
+    parse_ptr_tokens_bytes(pointer.as_bytes())
+}
+
+pub(super) fn parse_ptr_tokens_bytes(bytes: &[u8]) -> Result<Vec<Vec<u8>>, PtrError> {
+    if bytes.is_empty() {
         return Ok(Vec::new());
     }
-    let bytes = pointer.as_bytes();
     if bytes[0] != b'/' {
         return Err(PtrError {
             code: PtrErrorCode::Syntax,
@@ -5396,7 +7462,7 @@ fn parse_ptr_tokens(pointer: &str) -> Result<Vec<Vec<u8>>, PtrError> {
     Ok(tokens)
 }
 
-fn parse_ptr_array_index(tok: &[u8], pos: usize) -> Result<usize, PtrError> {
+pub(super) fn parse_ptr_array_index(tok: &[u8], pos: usize) -> Result<usize, PtrError> {
     if tok.is_empty() {
         return Err(PtrError {
             code: PtrErrorCode::Resolve,
@@ -5436,7 +7502,11 @@ fn parse_ptr_array_index(tok: &[u8], pos: usize) -> Result<usize, PtrError> {
 }
 
 pub fn ptr_get_val<'a>(root: ValRef<'a>, pointer: &str) -> Result<ValRef<'a>, PtrError> {
-    let tokens = parse_ptr_tokens(pointer)?;
+    ptr_get_val_n(root, pointer.as_bytes())
+}
+
+pub fn ptr_get_val_n<'a>(root: ValRef<'a>, pointer: &[u8]) -> Result<ValRef<'a>, PtrError> {
+    let tokens = parse_ptr_tokens_bytes(pointer)?;
     let mut cur = root;
     for tok in &tokens {
         match cur.get_type() {
@@ -5468,7 +7538,11 @@ pub fn ptr_get_val<'a>(root: ValRef<'a>, pointer: &str) -> Result<ValRef<'a>, Pt
 }
 
 pub fn ptr_get_mut(doc: &MutDoc, root: MutValId, pointer: &str) -> Result<MutValId, PtrError> {
-    let tokens = parse_ptr_tokens(pointer)?;
+    ptr_get_mut_n(doc, root, pointer.as_bytes())
+}
+
+pub fn ptr_get_mut_n(doc: &MutDoc, root: MutValId, pointer: &[u8]) -> Result<MutValId, PtrError> {
+    let tokens = parse_ptr_tokens_bytes(pointer)?;
     let mut cur = root;
     for tok in &tokens {
         match doc.get_type(cur) {
@@ -5499,12 +7573,24 @@ pub fn ptr_get_mut(doc: &MutDoc, root: MutValId, pointer: &str) -> Result<MutVal
     Ok(cur)
 }
 
-fn ptr_resolve_parent(doc: &MutDoc, tokens: &[Vec<u8>]) -> Result<MutValId, PtrError> {
-    let mut cur = doc.root.ok_or(PtrError {
-        code: PtrErrorCode::Null,
-        msg: "empty document",
-        pos: 0,
-    })?;
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct PtrCtx {
+    /// Parent container (`None` if `target` is the root itself).
+    pub parent: Option<MutValId>,
+    /// Resolved target value node.
+    pub target: MutValId,
+    /// Key node when `parent` is `Type::Obj` (`None` for arrays or root).
+    pub key: Option<MutValId>,
+    /// Element index in parent array, or pair index in parent object (`0` for root).
+    pub idx: usize,
+}
+
+pub(super) fn ptr_resolve_parent_from(
+    doc: &MutDoc,
+    root: MutValId,
+    tokens: &[Vec<u8>],
+) -> Result<MutValId, PtrError> {
+    let mut cur = root;
     for tok in tokens {
         match doc.get_type(cur) {
             Type::Obj => {
@@ -5534,19 +7620,21 @@ fn ptr_resolve_parent(doc: &MutDoc, tokens: &[Vec<u8>]) -> Result<MutValId, PtrE
     Ok(cur)
 }
 
-pub fn ptr_set_mut(
+fn ptr_resolve_parent(doc: &MutDoc, tokens: &[Vec<u8>]) -> Result<MutValId, PtrError> {
+    let root = doc.root.ok_or(PtrError {
+        code: PtrErrorCode::Null,
+        msg: "empty document",
+        pos: 0,
+    })?;
+    ptr_resolve_parent_from(doc, root, tokens)
+}
+
+pub(super) fn ptr_set_at_parent(
     doc: &mut MutDoc,
-    pointer: &str,
+    parent: MutValId,
+    last: &[u8],
     val: MutValId,
 ) -> Result<Option<MutValId>, PtrError> {
-    let tokens = parse_ptr_tokens(pointer)?;
-    if tokens.is_empty() {
-        let old = doc.root;
-        doc.root = Some(val);
-        return Ok(old);
-    }
-    let parent = ptr_resolve_parent(doc, &tokens[..tokens.len() - 1])?;
-    let last = &tokens[tokens.len() - 1];
     match doc.get_type(parent) {
         Type::Obj => {
             let old = doc.obj_get_n(parent, last);
@@ -5583,14 +7671,12 @@ pub fn ptr_set_mut(
     }
 }
 
-pub fn ptr_add_mut(doc: &mut MutDoc, pointer: &str, val: MutValId) -> Result<(), PtrError> {
-    let tokens = parse_ptr_tokens(pointer)?;
-    if tokens.is_empty() {
-        doc.root = Some(val);
-        return Ok(());
-    }
-    let parent = ptr_resolve_parent(doc, &tokens[..tokens.len() - 1])?;
-    let last = &tokens[tokens.len() - 1];
+pub(super) fn ptr_add_at_parent(
+    doc: &mut MutDoc,
+    parent: MutValId,
+    last: &[u8],
+    val: MutValId,
+) -> Result<(), PtrError> {
     match doc.get_type(parent) {
         Type::Obj => {
             let k = doc.strn(last);
@@ -5622,23 +7708,12 @@ pub fn ptr_add_mut(doc: &mut MutDoc, pointer: &str, val: MutValId) -> Result<(),
     }
 }
 
-pub fn ptr_replace_mut(
+pub(super) fn ptr_replace_at_parent(
     doc: &mut MutDoc,
-    pointer: &str,
+    parent: MutValId,
+    last: &[u8],
     val: MutValId,
 ) -> Result<MutValId, PtrError> {
-    let tokens = parse_ptr_tokens(pointer)?;
-    if tokens.is_empty() {
-        let old = doc.root.ok_or(PtrError {
-            code: PtrErrorCode::Null,
-            msg: "empty document",
-            pos: 0,
-        })?;
-        doc.root = Some(val);
-        return Ok(old);
-    }
-    let parent = ptr_resolve_parent(doc, &tokens[..tokens.len() - 1])?;
-    let last = &tokens[tokens.len() - 1];
     match doc.get_type(parent) {
         Type::Obj => {
             let old = doc.obj_get_n(parent, last).ok_or(PtrError {
@@ -5666,17 +7741,11 @@ pub fn ptr_replace_mut(
     }
 }
 
-pub fn ptr_remove_mut(doc: &mut MutDoc, pointer: &str) -> Result<MutValId, PtrError> {
-    let tokens = parse_ptr_tokens(pointer)?;
-    if tokens.is_empty() {
-        return Err(PtrError {
-            code: PtrErrorCode::Resolve,
-            msg: "cannot remove root document",
-            pos: 0,
-        });
-    }
-    let parent = ptr_resolve_parent(doc, &tokens[..tokens.len() - 1])?;
-    let last = &tokens[tokens.len() - 1];
+pub(super) fn ptr_remove_at_parent(
+    doc: &mut MutDoc,
+    parent: MutValId,
+    last: &[u8],
+) -> Result<MutValId, PtrError> {
     match doc.get_type(parent) {
         Type::Obj => doc.obj_remove_key_n(parent, last).ok_or(PtrError {
             code: PtrErrorCode::Resolve,
@@ -5697,6 +7766,87 @@ pub fn ptr_remove_mut(doc: &mut MutDoc, pointer: &str) -> Result<MutValId, PtrEr
             pos: 0,
         }),
     }
+}
+
+pub fn ptr_set_mut(
+    doc: &mut MutDoc,
+    pointer: &str,
+    val: MutValId,
+) -> Result<Option<MutValId>, PtrError> {
+    ptr_set_mut_n(doc, pointer.as_bytes(), val)
+}
+
+pub fn ptr_set_mut_n(
+    doc: &mut MutDoc,
+    pointer: &[u8],
+    val: MutValId,
+) -> Result<Option<MutValId>, PtrError> {
+    let tokens = parse_ptr_tokens_bytes(pointer)?;
+    if tokens.is_empty() {
+        let old = doc.root;
+        doc.root = Some(val);
+        return Ok(old);
+    }
+    let parent = ptr_resolve_parent(doc, &tokens[..tokens.len() - 1])?;
+    ptr_set_at_parent(doc, parent, &tokens[tokens.len() - 1], val)
+}
+
+pub fn ptr_add_mut(doc: &mut MutDoc, pointer: &str, val: MutValId) -> Result<(), PtrError> {
+    ptr_add_mut_n(doc, pointer.as_bytes(), val)
+}
+
+pub fn ptr_add_mut_n(doc: &mut MutDoc, pointer: &[u8], val: MutValId) -> Result<(), PtrError> {
+    let tokens = parse_ptr_tokens_bytes(pointer)?;
+    if tokens.is_empty() {
+        doc.root = Some(val);
+        return Ok(());
+    }
+    let parent = ptr_resolve_parent(doc, &tokens[..tokens.len() - 1])?;
+    ptr_add_at_parent(doc, parent, &tokens[tokens.len() - 1], val)
+}
+
+pub fn ptr_replace_mut(
+    doc: &mut MutDoc,
+    pointer: &str,
+    val: MutValId,
+) -> Result<MutValId, PtrError> {
+    ptr_replace_mut_n(doc, pointer.as_bytes(), val)
+}
+
+pub fn ptr_replace_mut_n(
+    doc: &mut MutDoc,
+    pointer: &[u8],
+    val: MutValId,
+) -> Result<MutValId, PtrError> {
+    let tokens = parse_ptr_tokens_bytes(pointer)?;
+    if tokens.is_empty() {
+        let old = doc.root.ok_or(PtrError {
+            code: PtrErrorCode::Null,
+            msg: "empty document",
+            pos: 0,
+        })?;
+        doc.root = Some(val);
+        return Ok(old);
+    }
+    let parent = ptr_resolve_parent(doc, &tokens[..tokens.len() - 1])?;
+    ptr_replace_at_parent(doc, parent, &tokens[tokens.len() - 1], val)
+}
+
+pub fn ptr_remove_mut(doc: &mut MutDoc, pointer: &str) -> Result<MutValId, PtrError> {
+    ptr_remove_mut_n(doc, pointer.as_bytes())
+}
+
+pub fn ptr_remove_mut_n(doc: &mut MutDoc, pointer: &[u8]) -> Result<MutValId, PtrError> {
+    let tokens = parse_ptr_tokens_bytes(pointer)?;
+    if tokens.is_empty() {
+        return Err(PtrError {
+            code: PtrErrorCode::Resolve,
+            msg: "cannot remove root document",
+            pos: 0,
+        });
+    }
+    let parent = ptr_resolve_parent(doc, &tokens[..tokens.len() - 1])?;
+    ptr_remove_at_parent(doc, parent, &tokens[tokens.len() - 1])
 }
 
 // ============================================================================
@@ -5851,13 +8001,194 @@ fn merge_patch_obj(doc: &mut MutDoc, target_obj: MutValId, patch_obj: &ValRef<'_
     }
 }
 
+/// Apply an RFC 6902 JSON Patch from a `MutDoc` to `target`.
+/// Atomic: if any operation fails, `target` is left unmodified.
+pub fn json_mut_patch(
+    target: &mut MutDoc,
+    patch_doc: &MutDoc,
+    patch_root: MutValId,
+) -> Result<(), PatchError> {
+    if (patch_root.0 as usize) >= patch_doc.nodes.len() || !patch_doc.is_arr(patch_root) {
+        return Err(PatchError { msg: "patch document must be an array", idx: 0 });
+    }
+    let mut work = target.clone();
+    let mut idx = 0usize;
+    let mut cur = patch_doc.arr_first(patch_root);
+    while let Some(op_obj) = cur {
+        if !patch_doc.is_obj(op_obj) {
+            return Err(PatchError { msg: "patch operation must be an object", idx });
+        }
+        let op = patch_doc
+            .obj_get(op_obj, "op")
+            .and_then(|v| patch_doc.as_str(v))
+            .ok_or(PatchError { msg: "missing 'op' string", idx })?;
+        let path = patch_doc
+            .obj_get(op_obj, "path")
+            .and_then(|v| patch_doc.as_str(v))
+            .ok_or(PatchError { msg: "missing 'path' string", idx })?;
+
+        match op {
+            "add" => {
+                let val = patch_doc
+                    .obj_get(op_obj, "value")
+                    .ok_or(PatchError { msg: "missing 'value' for add", idx })?;
+                let mv = work.copy_from_mut(patch_doc, val);
+                work.ptr_add(path, mv)
+                    .map_err(|e| PatchError { msg: e.msg, idx })?;
+            }
+            "remove" => {
+                work.ptr_remove(path)
+                    .map_err(|e| PatchError { msg: e.msg, idx })?;
+            }
+            "replace" => {
+                let val = patch_doc
+                    .obj_get(op_obj, "value")
+                    .ok_or(PatchError { msg: "missing 'value' for replace", idx })?;
+                let mv = work.copy_from_mut(patch_doc, val);
+                work.ptr_replace(path, mv)
+                    .map_err(|e| PatchError { msg: e.msg, idx })?;
+            }
+            "move" => {
+                let from = patch_doc
+                    .obj_get(op_obj, "from")
+                    .and_then(|v| patch_doc.as_str(v))
+                    .ok_or(PatchError { msg: "missing 'from' for move", idx })?;
+                if path == from {
+                    work.ptr_get(from)
+                        .map_err(|e| PatchError { msg: e.msg, idx })?;
+                } else {
+                    if path.starts_with(from) && path.as_bytes().get(from.len()) == Some(&b'/') {
+                        return Err(PatchError { msg: "cannot move into a child of itself", idx });
+                    }
+                    let moved = work
+                        .ptr_remove(from)
+                        .map_err(|e| PatchError { msg: e.msg, idx })?;
+                    work.ptr_add(path, moved)
+                        .map_err(|e| PatchError { msg: e.msg, idx })?;
+                }
+            }
+            "copy" => {
+                let from = patch_doc
+                    .obj_get(op_obj, "from")
+                    .and_then(|v| patch_doc.as_str(v))
+                    .ok_or(PatchError { msg: "missing 'from' for copy", idx })?;
+                let src_id = work
+                    .ptr_get(from)
+                    .map_err(|e| PatchError { msg: e.msg, idx })?;
+                let cloned = {
+                    let snapshot = work.clone();
+                    work.copy_from_mut(&snapshot, src_id)
+                };
+                work.ptr_add(path, cloned)
+                    .map_err(|e| PatchError { msg: e.msg, idx })?;
+            }
+            "test" => {
+                let expected_id = patch_doc
+                    .obj_get(op_obj, "value")
+                    .ok_or(PatchError { msg: "missing 'value' for test", idx })?;
+                let actual_id = work
+                    .ptr_get(path)
+                    .map_err(|e| PatchError { msg: e.msg, idx })?;
+                if !work.val_equals(actual_id, patch_doc, expected_id) {
+                    return Err(PatchError { msg: "test operation failed", idx });
+                }
+            }
+            _ => {
+                return Err(PatchError { msg: "unsupported patch op", idx });
+            }
+        }
+        idx += 1;
+        cur = patch_doc.arr_next(patch_root, op_obj);
+    }
+    *target = work;
+    Ok(())
+}
+
+/// Apply an RFC 7386 JSON Merge-Patch from a `MutDoc` to `target`.
+pub fn json_mut_merge_patch(
+    target: &mut MutDoc,
+    patch_doc: &MutDoc,
+    patch_root: MutValId,
+) -> bool {
+    if (patch_root.0 as usize) >= patch_doc.nodes.len() {
+        return false;
+    }
+    if !patch_doc.is_obj(patch_root) {
+        let new_root = target.copy_from_mut(patch_doc, patch_root);
+        target.set_root(new_root);
+        return true;
+    }
+    let root = match target.root() {
+        Some(r) if target.is_obj(r) => r,
+        _ => {
+            let o = target.obj();
+            target.set_root(o);
+            o
+        }
+    };
+    merge_patch_mut_obj(target, root, patch_doc, patch_root);
+    true
+}
+
+fn merge_patch_mut_obj(
+    doc: &mut MutDoc,
+    target_obj: MutValId,
+    patch_doc: &MutDoc,
+    patch_obj: MutValId,
+) {
+    let mut cur = patch_doc.obj_first_key(patch_obj);
+    while let Some(kid) = cur {
+        let v = MutValId(patch_doc.nodes[kid.0 as usize].next);
+        if let Some(key_bytes) = patch_doc.str_bytes(kid) {
+            if patch_doc.is_null(v) {
+                doc.obj_remove_key_n(target_obj, key_bytes);
+            } else if patch_doc.is_obj(v) {
+                let child_obj = match doc.obj_get_n(target_obj, key_bytes) {
+                    Some(existing) if doc.is_obj(existing) => existing,
+                    _ => {
+                        let new_obj = doc.obj();
+                        let mk = doc.strn(key_bytes);
+                        doc.obj_put(target_obj, mk, new_obj);
+                        new_obj
+                    }
+                };
+                merge_patch_mut_obj(doc, child_obj, patch_doc, v);
+            } else {
+                let mv = doc.copy_from_mut(patch_doc, v);
+                let mk = doc.strn(key_bytes);
+                doc.obj_put(target_obj, mk, mv);
+            }
+        }
+        cur = patch_doc.obj_next_key(patch_obj, kid);
+    }
+}
+} // mod utils_impl
+
+#[cfg(feature = "utils")]
+pub use utils_impl::*;
+#[cfg(feature = "utils")]
+use utils_impl::{
+    parse_ptr_array_index, parse_ptr_tokens_bytes, ptr_add_at_parent, ptr_remove_at_parent,
+    ptr_replace_at_parent, ptr_resolve_parent_from, ptr_set_at_parent,
+};
+
 // ============================================================================
 // Unit Tests
 // ============================================================================
 
-#[cfg(test)]
+#[cfg(all(
+    test,
+    feature = "std",
+    feature = "reader",
+    feature = "writer",
+    feature = "utils",
+    feature = "non-standard",
+    feature = "utf8-validation"
+))]
 mod tests {
     use super::*;
+    use super::reader_impl::{MAX_READ_DEPTH, swar_parse_4_digits, swar_parse_8_digits};
+    use super::writer_impl::write_f64;
 
     #[test]
     fn test_basic_read_write() {
@@ -6211,7 +8542,7 @@ mod tests {
         for &v in &vals {
             let mut out = Vec::new();
             write_f64(v, WriteFlags::NOFLAG, &mut out).unwrap();
-            let s = std::str::from_utf8(&out).unwrap();
+            let s = core::str::from_utf8(&out).unwrap();
             let parsed: f64 = s.parse().unwrap();
             assert_eq!(
                 parsed.to_bits(),
@@ -6343,5 +8674,85 @@ mod tests {
         let mut mval_out = Vec::new();
         mdoc.write_val_to(mnums, &mut mval_out, WriteFlags::NOFLAG).unwrap();
         assert_eq!(mval_out, b"[1,2,3]");
+    }
+
+    #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+    #[test]
+    fn test_simd_vs_swar_differential() {
+        // 1. scan_str_ascii: compare SIMD (AVX2/SSE2) vs Verus-verified SWAR across lengths, offsets, and bytes
+        let mut buf = vec![b'a'; 96];
+        let critical_positions = [0usize, 1, 7, 8, 15, 16, 17, 31, 32, 33, 47, 48, 63, 64, 79];
+        for &quote in &[b'"', b'\''] {
+            for start in [0usize, 1, 7, 15, 16] {
+                for len in [0usize, 1, 7, 8, 15, 16, 17, 31, 32, 33, 48, 64, 79] {
+                    if start + len > buf.len() {
+                        continue;
+                    }
+                    buf[start..start + len].fill(b'x');
+                    let slice = &buf[..start + len];
+                    assert_eq!(
+                        super::simd_impl::scan_str_ascii_x86_64(slice, start, quote),
+                        swar_scan_str_ascii(slice, start, quote),
+                        "plain mismatch start={start} len={len}"
+                    );
+
+                    // Slash before stop, slash at stop, and special stop bytes
+                    for &pos in &critical_positions {
+                        if pos >= len {
+                            continue;
+                        }
+                        for &b in &[0x00u8, 0x0A, 0x1F, b'/', b'\\', b'"', b'\'', 0x7F, 0x80, 0xFF] {
+                            buf[start + pos] = b;
+                            assert_eq!(
+                                super::simd_impl::scan_str_ascii_x86_64(
+                                    &buf[..start + len],
+                                    start,
+                                    quote
+                                ),
+                                swar_scan_str_ascii(&buf[..start + len], start, quote),
+                                "byte={b:#x} start={start} len={len} pos={pos}"
+                            );
+                        }
+                        // Also test slash earlier + stop later
+                        if pos > 0 {
+                            buf[start] = b'/';
+                            buf[start + pos] = b'\\';
+                            assert_eq!(
+                                super::simd_impl::scan_str_ascii_x86_64(
+                                    &buf[..start + len],
+                                    start,
+                                    quote
+                                ),
+                                swar_scan_str_ascii(&buf[..start + len], start, quote),
+                                "slash-before-stop start={start} len={len} pos={pos}"
+                            );
+                            buf[start] = b'x';
+                        }
+                        buf[start + pos] = b'x';
+                    }
+                }
+            }
+        }
+
+        // 2. skip_ws_fast: compare SIMD whitespace skipping vs scalar is_ws_std
+        let ws_chars = [b' ', b'\t', b'\n', b'\r'];
+        let mut ws_buf = vec![b' '; 80];
+        for start in [0usize, 1, 15, 16, 17] {
+            for ws_len in 0usize..=65 {
+                if start + ws_len >= ws_buf.len() {
+                    continue;
+                }
+                for i in 0..ws_len {
+                    ws_buf[start + i] = ws_chars[i % ws_chars.len()];
+                }
+                ws_buf[start + ws_len] = b'{';
+                let expected = start + ws_len;
+                assert_eq!(
+                    skip_ws_fast(&ws_buf[..start + ws_len + 1], start),
+                    expected,
+                    "skip_ws mismatch start={start} ws_len={ws_len}"
+                );
+            }
+        }
     }
 }

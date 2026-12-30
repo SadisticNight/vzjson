@@ -4,3 +4,9 @@
 .DS_Store
 Thumbs.db
 tests/JSONTestSuite/
+AGENTS.md
+CLAUDE.md
+GEMINI.md
+.codex/
+.gemini/
+.agents/

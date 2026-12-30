@@ -9,10 +9,28 @@ readme = "README.md"
 description = "High-performance pure-Rust JSON library inspired by yyjson 0.13.0 (#![forbid(unsafe_code)])"
 keywords = ["json", "parser", "serializer", "swar", "yyjson"]
 categories = ["encoding", "parser-implementations"]
-exclude = ["tests/JSONTestSuite/**"]
+exclude = ["tests/JSONTestSuite/**", "verus/**", "tools/**"]
 
 [lib]
 name = "vzjson"
+
+[features]
+default = ["std", "reader", "writer", "utils", "non-standard", "utf8-validation"]
+std = []
+reader = []
+writer = []
+utils = []
+non-standard = []
+utf8-validation = []
+simd = []
+vzalloc = ["std", "dep:mi-alloc"]
+
+[dependencies]
+mi-alloc = { git = "https://github.com/SadisticNight/vzalloc.git", branch = "main", features = ["std"], optional = true }
+
+[[test]]
+name = "vzalloc_integration"
+required-features = ["vzalloc"]
 
 [profile.release]
 opt-level = 3          # Máxima optimización

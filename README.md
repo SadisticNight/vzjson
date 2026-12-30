@@ -1,21 +1,62 @@
 # vzjson
 
-A high-performance, zero-dependency, pure-Rust JSON library (`#![forbid(unsafe_code)]`) inspired by [yyjson](https://github.com/ibireme/yyjson) (v0.13.0).
+A high-performance, `#![no_std]`-capable pure-Rust JSON library with **1:1 API and feature parity** with [yyjson](https://github.com/ibireme/yyjson) `master` (v0.13.0 + `ALLOW_UNESCAPED_CTRL`), formally verified with **Verus + Z3** and audited under **Miri**.
+
+> By default (`default` features), `vzjson` has **zero external dependencies** and **zero `unsafe` code**, enforced by `#![cfg_attr(not(feature = "simd"), forbid(unsafe_code))]`.
 
 ## Features
 
-- **100% Safe Rust**: Enforced with `#![forbid(unsafe_code)]` and zero runtime crate dependencies.
-- **Flat Pre-Order DOM**: Immutable `Doc` stores 16-byte `Val` nodes in a contiguous `Vec<Val>` with `u64` payloads and a pooled string buffer (plus zero-copy `Doc::read_insitu`).
-- **Mutable DOM (`MutDoc`)**: Build, edit, and serialize JSON trees with linked container nodes and `Doc::to_mut()` / `MutDoc::to_doc()`.
-- **SWAR Acceleration (Safe Rust)**:
-  - 8-byte SWAR string scanning (`swar_scan_str_ascii`) with `trailing_zeros()` byte-index resolution.
-  - 4-byte and 8-byte SWAR ASCII digit block parsing (`swar_parse_4_digits`, `swar_parse_8_digits`) in `read_number`.
-  - Adaptive reader/writer capacity estimation (`estimate_reader_capacities`, `estimate_writer_capacity`) across dense numeric, long-string, mixed, and pretty-printed payloads.
+- **100% Safe Rust by Default**: Enforced with `#![cfg_attr(not(feature = "simd"), forbid(unsafe_code))]` and zero runtime crate dependencies (`#![no_std]` + `alloc` supported).
+- **Flat Pre-Order DOM (`Doc`, `ValRef`)**: Immutable `Doc` stores 16-byte `Val` nodes in a contiguous `Vec<Val>` with `u64` payloads and a pooled string buffer (plus zero-copy `Doc::read_insitu`, `ObjIter::get`/`get_n`, and safe in-place leaf mutation via `Doc::set_*`).
+- **Mutable DOM (`MutDoc`)**: Build, edit, and serialize JSON trees with arena-backed circular doubly-linked lists, `Doc::to_mut()` / `MutDoc::to_doc()`, typed array/object helpers (`arr_remove_range`, `obj_insert`/`replace`/`rotate`/`put_*`), and cursor-style `MutArrIter` / `MutObjIter` with O(1) in-place removal.
+- **Standalone Numbers & Per-Node Formatting**: `read_number*` / `write_number*`, plus per-node `set_fp_to_fixed`, `set_fp_to_float`, and `set_str_noesc` flags matching `yyjson` precedence.
+- **SWAR & Opt-in SIMD Acceleration**:
+  - Default safe 8-byte SWAR string scanning (`swar_scan_str_ascii`) and 4/8-byte ASCII digit parsing (`swar_parse_4_digits`, `swar_parse_8_digits`).
+  - Optional `--features simd` for 16-byte SSE2 / 32-byte AVX2 string scanning and whitespace skipping on `x86_64`.
 - **Standards & Extensions**:
   - Strict RFC 8259 parsing and serialization by default (`ReadFlags::NOFLAG`).
-  - Optional JSON5-style extensions (comments, trailing commas, `Inf`/`NaN`, hex numbers, single quotes).
-  - RFC 6901 JSON Pointer (`doc.ptr(...)` / `val.ptr(...)`) and RFC 7396 JSON Merge Patch.
-  - Incremental reader (`IncrReader`) and Schubfach-based `f64` formatting.
+  - Full JSON5 extensions (`comments`, `trailing commas`, `Inf`/`NaN`, hex/ext numbers, single quotes, unquoted keys, `ALLOW_UNESCAPED_CTRL`).
+  - RFC 6901 JSON Pointer (`PtrCtx` O(1) context mutations, relative `ptr_*_from`, byte-slice `*_n` variants), RFC 6902 JSON Patch, and RFC 7386 JSON Merge-Patch (both `Doc -> MutDoc` and direct `MutDoc -> MutDoc`).
+  - Incremental reader (`IncrReader`, O(N)), zero-allocation `write_buf`, `write_file`/`write_to` on documents and standalone values, Schubfach `f64` formatting, and strict-budget `PoolAlc::with_limit` / `DynAlc`.
+
+---
+
+## `unsafe` Boundary & Formal Verification Architecture
+
+`vzjson` isolates all core algorithms, tag bit-packing, UTF-8 decoding, JSON Pointer parsing, and circular-list arena transitions inside **100% safe, formally verified Rust**:
+
+| Component | `unsafe` Policy | Responsibility | Verification |
+| --- | --- | --- | --- |
+| **Default build (`vzjson`)** | **`#![forbid(unsafe_code)]`** (`0` `unsafe` blocks) | Complete `Doc` / `MutDoc` DOM, SWAR reader, Schubfach writer, JSON Pointer / Patch / Merge-Patch, `IncrReader`, `PoolAlc` | **Verus + Z3** + `JSONTestSuite` + integration tests |
+| **`verus/verified_*.rs`** | **`#![forbid(unsafe_code)]`** (`0` `unsafe` blocks) | Formal proofs of 16-byte tags, per-node FP flags, RFC 3629 UTF-8, SWAR bit-hacks, JSON Pointer bounds, circular-list & budget invariants | **Verus + Z3** (`5/5 files, 158 verified, 0 errors, 0 warnings`) |
+| **`simd_impl` (`--features simd`)** | Isolated `x86_64` SSE2/AVX2 module | 16-byte SSE2 & 32-byte AVX2 `scan_str_ascii` and `skip_ws` | **Miri** (`cargo +nightly miri test --features simd`) + bit-exact differential tests vs SWAR |
+| **`vzalloc` (`--features vzalloc`)** | `0` `unsafe` added in `vzjson` | Opt-in re-export of `VzAlloc` (`#[global_allocator]`) from [`vzalloc`](https://github.com/SadisticNight/vzalloc) | `vzalloc` Verus + Miri suite + multi-threaded `vzalloc_integration` |
+
+### `unsafe` Audit Rules (for `--features simd`)
+1. **Zero `unsafe` by default**: `#![cfg_attr(not(feature = "simd"), forbid(unsafe_code))]` guarantees `unsafe` cannot compile unless `--features simd` is explicitly enabled.
+2. **Every `unsafe fn` and `unsafe` block requires a `// SAFETY:` justification** documenting:
+   - **Bounds & Provenance**: loop guards (`p + 16 <= bytes.len()` for SSE2, `p + 32 <= bytes.len()` for AVX2) keep `bytes.as_ptr().add(p)` strictly within the slice allocation.
+   - **Alignment**: `_mm_loadu_si128` and `_mm256_loadu_si256` perform unaligned loads (alignment 1).
+   - **CPU Features**: SSE2 is baseline on `x86_64`; AVX2 is gated by runtime `std::is_x86_feature_detected!("avx2")` (and falls back to SSE2 under `#[cfg(miri)]`).
+3. **Zero UB under Miri**: `cargo +nightly miri test --features simd` executes the `unsafe` SSE2 path and differential suite with zero UB.
+4. **Bit-exact differential oracle**: `test_simd_vs_swar_differential` compares SIMD results against the Verus-verified safe SWAR path across unaligned offsets, lengths, and all byte values `0x00..=0xFF`.
+
+---
+
+## Cargo Feature Flags
+
+| Feature | Default | Description |
+| --- | :---: | --- |
+| `std` | Yes | Standard library support (`fs`, `io::Read`/`Write`, `std::error::Error`, runtime AVX2 detection). Disable for `#![no_std]` + `alloc`. |
+| `reader` | Yes | JSON parser (`Doc::read*`, `IncrReader`, `read_number*`). |
+| `writer` | Yes | JSON serializer (`write*`, `write_buf`, `write_number*`, Schubfach). |
+| `utils` | Yes | JSON Pointer (`PtrCtx`, `*_n`), JSON Patch, and JSON Merge-Patch. |
+| `non-standard` | Yes | JSON5 extensions, comments, trailing commas, `Inf`/`NaN`, `ALLOW_UNESCAPED_CTRL`, BOM. |
+| `utf8-validation` | Yes | Strict RFC 3629 UTF-8 validation (disable to omit validation branches at compile time). |
+| `simd` | No | Opt-in `x86_64` SSE2/AVX2 acceleration for string scanning and whitespace skipping. |
+| `vzalloc` | No | Opt-in integration with [`vzalloc`](https://github.com/SadisticNight/vzalloc) (`vzjson::VzAlloc` global allocator). |
+
+---
 
 ## Quick Start
 
@@ -40,6 +81,49 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 ```
+
+### Using `vzjson` with `vzalloc` (`--features vzalloc`)
+
+```rust
+use vzjson::{Doc, ReadFlags, VzAlloc, WriteFlags};
+
+#[global_allocator]
+static GLOBAL: VzAlloc = VzAlloc;
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let doc = Doc::read_str(r#"{"allocator":"vzalloc","parity":"1:1"}"#, ReadFlags::NOFLAG)?;
+    println!("{}", doc.write(WriteFlags::NOFLAG)?);
+    Ok(())
+}
+```
+
+---
+
+## Verification & Testing
+
+```sh
+# Formal verification (Verus + Z3: --no-cheating, --no-external-by-default, -V check-api-safety, --rlimit 10, -D warnings)
+pwsh -NoProfile -ExecutionPolicy Bypass -File tools/verify_all_verus.ps1
+
+# Default safe build & tests (#![forbid(unsafe_code)], 0 dependencies)
+cargo test --lib
+cargo test --test parity_blocks_1_2
+cargo test --test parity_blocks_3_4
+
+# Opt-in SIMD & Miri UB audit
+cargo test --features simd --lib
+cargo +nightly miri test --features simd --lib
+cargo +nightly miri test --features simd --test parity_blocks_1_2
+MIRIFLAGS="-Zmiri-disable-isolation" cargo +nightly miri test --features simd --test parity_blocks_3_4
+
+# #![no_std] + alloc build check
+cargo check --no-default-features --features "reader,writer,utils"
+
+# Opt-in vzalloc integration
+cargo test --features "vzalloc,simd" --test vzalloc_integration
+```
+
+---
 
 ## Conformance ([JSONTestSuite](https://github.com/nst/JSONTestSuite))
 

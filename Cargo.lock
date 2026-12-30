@@ -3,5 +3,30 @@
 version = 4
 
 [[package]]
+name = "mi-alloc"
+version = "0.1.0"
+source = "git+https://github.com/SadisticNight/vzalloc.git?branch=main#3b46776d90fd01f858d05e023b1bc66e56e67bb6"
+dependencies = [
+ "mi-core",
+ "mi-sys",
+]
+
+[[package]]
+name = "mi-core"
+version = "0.1.0"
+source = "git+https://github.com/SadisticNight/vzalloc.git?branch=main#3b46776d90fd01f858d05e023b1bc66e56e67bb6"
+
+[[package]]
+name = "mi-sys"
+version = "0.1.0"
+source = "git+https://github.com/SadisticNight/vzalloc.git?branch=main#3b46776d90fd01f858d05e023b1bc66e56e67bb6"
+dependencies = [
+ "mi-core",
+]
+
+[[package]]
 name = "vzjson"
 version = "1.1.0"
+dependencies = [
+ "mi-alloc",
+]
