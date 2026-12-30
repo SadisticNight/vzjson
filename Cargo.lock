@@ -3,32 +3,35 @@
 version = 4
 
 [[package]]
-name = "mi-alloc"
+name = "vzalloc"
 version = "0.1.0"
-source = "git+https://github.com/SadisticNight/vzalloc.git?branch=main#3b46776d90fd01f858d05e023b1bc66e56e67bb6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bef204645a5b0cfba24e783fde3ba4a2b91737655808afbbb0586efff17db1ae"
 dependencies = [
- "mi-core",
- "mi-sys",
+ "vzalloc-core",
+ "vzalloc-sys",
 ]
 
 [[package]]
-name = "mi-core"
+name = "vzalloc-core"
 version = "0.1.0"
-source = "git+https://github.com/SadisticNight/vzalloc.git?branch=main#3b46776d90fd01f858d05e023b1bc66e56e67bb6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b23e5f421db0b53f2189d416a7198e82d084c6b9202c36ddc6ceb614ea06cad9"
 
 [[package]]
-name = "mi-sys"
+name = "vzalloc-sys"
 version = "0.1.0"
-source = "git+https://github.com/SadisticNight/vzalloc.git?branch=main#3b46776d90fd01f858d05e023b1bc66e56e67bb6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c32650f76fab3433bd155a8636c118ac8447ecc37caad706d0e8f4199ab68c4c"
 dependencies = [
- "mi-core",
+ "vzalloc-core",
 ]
 
 [[package]]
 name = "vzjson"
 version = "1.2.0"
 dependencies = [
- "mi-alloc",
+ "vzalloc",
 ]
 
 [[package]]

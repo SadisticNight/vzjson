@@ -26,7 +26,7 @@ simd = []
 vzalloc = ["std", "dep:mi-alloc"]
 
 [dependencies]
-mi-alloc = { git = "https://github.com/SadisticNight/vzalloc.git", branch = "main", features = ["std"], optional = true }
+mi-alloc = { package = "vzalloc", version = "0.1.0", default-features = false, features = ["std"], optional = true }
 
 [[test]]
 name = "vzalloc_integration"
