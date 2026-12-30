@@ -37,10 +37,10 @@ pub use mi_alloc::VzAlloc;
 // ============================================================================
 
 pub const VZJSON_VERSION_MAJOR: u32 = 1;
-pub const VZJSON_VERSION_MINOR: u32 = 1;
+pub const VZJSON_VERSION_MINOR: u32 = 2;
 pub const VZJSON_VERSION_PATCH: u32 = 0;
-pub const VZJSON_VERSION_HEX: u32 = 0x010100;
-pub const VZJSON_VERSION_STRING: &str = "1.1.0";
+pub const VZJSON_VERSION_HEX: u32 = 0x010200;
+pub const VZJSON_VERSION_STRING: &str = "1.2.0";
 
 pub const fn vzjson_version() -> u32 {
     VZJSON_VERSION_HEX

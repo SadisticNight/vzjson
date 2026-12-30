@@ -97,6 +97,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
+### C, C++17, and Python Bindings (`crates/vzjson-cabi` & `python/`)
+
+Build the native shared and static libraries (`vzjson_cabi.dll` / `libvzjson_cabi.so` / `libvzjson_cabi.dylib` + `.a`/`.lib`):
+
+```sh
+cargo build -p vzjson-cabi --release
+# Optional: enable x86_64 SIMD + vzalloc in the native library
+cargo build -p vzjson-cabi --release --features "simd,vzalloc"
+```
+
+- **C11**: `#include "vzjson.h"` (from `crates/vzjson-cabi/include/`) and link `-lvzjson_cabi`.
+- **C++17**: `#include "vzjson.hpp"` (header-only RAII wrapper: `vzjson::Doc`, `vzjson::MutDoc`).
+- **Python**: add `python/` to `PYTHONPATH` (or `pip install ./python`) and `import vzjson` (`loads`, `dumps`, `load`, `dump`, `Document`, `MutDocument`).
+
 ---
 
 ## Verification & Testing

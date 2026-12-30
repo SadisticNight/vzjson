@@ -10,3 +10,8 @@ GEMINI.md
 .codex/
 .gemini/
 .agents/
+*.exe
+python/vzjson/*.dll
+python/vzjson/*.so
+python/vzjson/*.dylib
+**/__pycache__/
