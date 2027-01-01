@@ -30,7 +30,7 @@ use core::ops::{BitAnd, BitAndAssign, BitOr, BitOrAssign, Not};
 use std::path::Path;
 
 #[cfg(feature = "vzalloc")]
-pub use mi_alloc::VzAlloc;
+pub use vzalloc::VzAlloc;
 
 // ============================================================================
 // Version
@@ -38,9 +38,9 @@ pub use mi_alloc::VzAlloc;
 
 pub const VZJSON_VERSION_MAJOR: u32 = 1;
 pub const VZJSON_VERSION_MINOR: u32 = 2;
-pub const VZJSON_VERSION_PATCH: u32 = 0;
-pub const VZJSON_VERSION_HEX: u32 = 0x010200;
-pub const VZJSON_VERSION_STRING: &str = "1.2.0";
+pub const VZJSON_VERSION_PATCH: u32 = 1;
+pub const VZJSON_VERSION_HEX: u32 = 0x010201;
+pub const VZJSON_VERSION_STRING: &str = "1.2.1";
 
 pub const fn vzjson_version() -> u32 {
     VZJSON_VERSION_HEX

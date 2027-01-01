@@ -7,7 +7,7 @@
 #include <string>
 
 int main() {
-    assert(vzjson_cabi_version() == 0x010200u);
+    assert(vzjson_cabi_version() == 0x010201u);
 
     auto doc = vzjson::Doc::read(R"({"a":1,"b":[-2,3.25],"s":"hi","t":true})");
     assert(doc.val_count() > 0);

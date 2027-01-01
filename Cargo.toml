@@ -1,6 +1,6 @@
 [package]
 name = "vzjson"
-version = "1.2.0"
+version = "1.2.1"
 edition = "2021"
 authors = ["Luis Morinigo"]
 license = "MIT"
@@ -23,10 +23,10 @@ utils = []
 non-standard = []
 utf8-validation = []
 simd = []
-vzalloc = ["std", "dep:mi-alloc"]
+vzalloc = ["std", "dep:vzalloc"]
 
 [dependencies]
-mi-alloc = { package = "vzalloc", version = "0.1.0", default-features = false, features = ["std"], optional = true }
+vzalloc = { version = "0.1.0", features = ["std"], optional = true }
 
 [[test]]
 name = "vzalloc_integration"

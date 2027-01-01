@@ -6,7 +6,7 @@
 #include <string.h>
 
 int main(void) {
-    assert(vzjson_cabi_version() == 0x010200u);
+    assert(vzjson_cabi_version() == 0x010201u);
 
     /* 1. Read standard JSON and inspect values */
     const char *json = "{\"name\":\"vzjson\",\"nums\":[10,-20,3.5],\"ok\":true,\"nil\":null}";
